@@ -101,6 +101,7 @@ try {
             'FrpGUI.exe' = $exe
             'FrpGUI.exe.config' = Join-Path $app 'FrpGUI.exe.config'
             'README.md' = Join-Path $root 'README.md'
+            'docs/frpgui-tcp.png' = Join-Path $root 'docs/frpgui-tcp.png'
         }
         foreach ($file in $coreFiles) { $files["frp/$file"] = Join-Path $core $file }
         foreach ($file in $files.GetEnumerator()) {
