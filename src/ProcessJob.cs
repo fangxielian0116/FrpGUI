@@ -31,15 +31,16 @@ namespace FrpGui
 
         public ChildProcess Start(string executable, string configPath, bool verify, Action<string> output)
         {
+            bool xray = String.Equals(Path.GetFileName(executable), "xray.exe", StringComparison.OrdinalIgnoreCase);
             if (!File.Exists(executable))
-                throw new FileNotFoundException("缺少 FRP 核心 " + Path.GetFileName(executable) + "。请重新解压完整离线包。", executable);
+                throw new FileNotFoundException((xray ? "缺少代理核心 " : "缺少 FRP 核心 ") + Path.GetFileName(executable) + "。请重新解压完整离线包。", executable);
 
             var process = new Process
             {
                 StartInfo = new ProcessStartInfo
                 {
                     FileName = executable,
-                    Arguments = (verify ? "verify " : "") + "-c \"" + configPath + "\"",
+                    Arguments = (xray ? "run " : verify ? "verify " : "") + "-c \"" + configPath + "\"",
                     WorkingDirectory = Path.GetDirectoryName(configPath),
                     UseShellExecute = false,
                     CreateNoWindow = true,
@@ -50,6 +51,8 @@ namespace FrpGui
                 }
             };
 
+            if (xray)
+                process.StartInfo.EnvironmentVariables["XRAY_LOCATION_ASSET"] = Path.GetDirectoryName(executable);
             DataReceivedEventHandler onOutput = (sender, args) =>
             {
                 if (args.Data != null)
@@ -144,6 +147,7 @@ namespace FrpGui
     internal sealed class ChildProcess : IDisposable
     {
         private readonly Process process;
+        public int Id { get { return process.Id; } }
         public Task<int> Completion { get; private set; }
 
         public ChildProcess(Process process)

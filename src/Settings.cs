@@ -40,6 +40,11 @@ namespace FrpGui
         [DataMember] public string Token;
         [DataMember] public int? HttpPort;
         [DataMember] public int? HttpsPort;
+        [DataMember(EmitDefaultValue = false)] public bool ProxyEnabled;
+        [DataMember(EmitDefaultValue = false)] public int? ProxyPort;
+        [DataMember(EmitDefaultValue = false)] public string PairingCode;
+        [DataMember(EmitDefaultValue = false)] public string DirectRules;
+        public int LocalProxyPort { get { return ProxyPort ?? 17890; } }
         [DataMember] public List<Mapping> Mappings;
 
         public static Profile Create(string name, string token)
@@ -146,6 +151,8 @@ namespace FrpGui
 
                 Directory.CreateDirectory(RuntimeDirectory);
                 foreach (var stale in Directory.GetFiles(RuntimeDirectory, "frpgui-*.toml"))
+                    TryDelete(stale);
+                foreach (var stale in Directory.GetFiles(RuntimeDirectory, "frpgui-*.json"))
                     TryDelete(stale);
             }
             catch
@@ -283,6 +290,8 @@ namespace FrpGui
             {
                 result.AppendLine("serverAddr = " + Quote(profile.Address));
                 result.AppendLine("serverPort = " + Number(profile.Port));
+                if (profile.ProxyEnabled)
+                    result.AppendLine("loginFailExit = false");
             }
             else
             {

@@ -11,7 +11,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("FrpGUI")]
 [assembly: AssemblyProduct("FrpGUI")]
-[assembly: AssemblyVersion("0.1.0.0")]
+[assembly: AssemblyVersion("0.2.0.0")]
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 
 namespace FrpGui
@@ -33,6 +33,8 @@ namespace FrpGui
                 using (var window = new MainWindow(store, job, root))
                 using (var activation = new EventWaitHandle(false, EventResetMode.AutoReset, activationName))
                 {
+                    using (var recovery = new SystemProxyLease(SystemProxyLease.UserDirectory, new WinInetSettings()))
+                        recovery.Recover();
                     RegisteredWaitHandle registration = null;
                     window.Shown += (sender, args) =>
                     {
@@ -101,7 +103,7 @@ namespace FrpGui
         private bool quitting;
         private bool allowClose;
 
-        public MainWindow(ProfileStore store, ProcessJob job, string root)
+        public MainWindow(ProfileStore store, ProcessJob job, string root, Func<Role, SystemProxyLease> proxyLease = null)
         {
             this.job = job;
             Text = "FrpGUI";
@@ -115,8 +117,9 @@ namespace FrpGui
             ClientSize = new Size(805, 610);
             MinimumSize = new Size(650, 560);
 
-            client = new RolePane(Role.Client, store, job, root);
-            server = new RolePane(Role.Server, store, job, root);
+            if (proxyLease == null) proxyLease = r => new SystemProxyLease(SystemProxyLease.UserDirectory, new WinInetSettings());
+            client = new RolePane(Role.Client, store, job, root, () => proxyLease(Role.Client));
+            server = new RolePane(Role.Server, store, job, root, () => proxyLease(Role.Server));
             tabs.Name = "Roles";
             tabs.Dock = DockStyle.Fill;
             tabs.SizeMode = TabSizeMode.Fixed;
@@ -175,6 +178,11 @@ namespace FrpGui
                     announced = true;
                 }
             }
+            else if (!quitting && e.CloseReason != CloseReason.UserClosing)
+            {
+                client.BeginShutdown();
+                server.BeginShutdown();
+            }
             base.OnFormClosing(e);
         }
 
@@ -200,7 +208,7 @@ namespace FrpGui
             client.BeginShutdown();
             server.BeginShutdown();
             job.Dispose();
-            await Task.WhenAny(Task.WhenAll(client.ActiveTask, server.ActiveTask), Task.Delay(3000));
+            await Task.WhenAll(client.ActiveTask, server.ActiveTask);
             allowClose = true;
             Close();
         }

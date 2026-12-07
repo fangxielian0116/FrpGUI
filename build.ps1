@@ -1,6 +1,7 @@
 [CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
     [string] $FrpArchive,
+    [string] $XrayArchive,
     [Parameter(ParameterSetName = 'GuiOnly')][switch] $GuiOnly,
     [Parameter(ParameterSetName = 'Debug')][switch] $RunDebug
 )
@@ -25,6 +26,7 @@ $compilerOptions = @(
     '/nologo', '/target:winexe', '/platform:x64', '/langversion:5', '/codepage:65001', '/warn:4',
     "/out:$exe", "/win32manifest:$manifest", "/win32icon:$icon", '/reference:System.dll', '/reference:System.Core.dll',
     '/reference:System.Drawing.dll', '/reference:System.Windows.Forms.dll', '/reference:System.Runtime.Serialization.dll'
+    '/reference:System.Web.Extensions.dll'
 )
 if ($RunDebug) {
     $compilerOptions += @('/debug:full', '/optimize-', '/define:DEBUG,TRACE')
@@ -85,6 +87,28 @@ try {
     }
 } finally { $frp.Dispose() }
 
+$xrayVersion = '26.11.9'
+$xrayHash = '1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d'
+$xrayPath = if ($XrayArchive) { (Resolve-Path -LiteralPath $XrayArchive).Path } else { Join-Path $buildRoot "Xray-v$xrayVersion-windows-64.zip" }
+if (-not (Test-Path -LiteralPath $xrayPath -PathType Leaf)) {
+    $download = "$xrayPath.$([Guid]::NewGuid().ToString('N')).download"
+    try {
+        Invoke-WebRequest -UseBasicParsing -TimeoutSec 120 -Uri "https://github.com/XTLS/Xray-core/releases/download/v$xrayVersion/Xray-windows-64.zip" -OutFile $download
+        if ((Get-FileHash -LiteralPath $download -Algorithm SHA256).Hash -ne $xrayHash) { throw 'Xray download checksum mismatch.' }
+        Move-Item -LiteralPath $download -Destination $xrayPath
+    } finally { if (Test-Path -LiteralPath $download) { Remove-Item -LiteralPath $download -Force } }
+}
+if ((Get-FileHash -LiteralPath $xrayPath -Algorithm SHA256).Hash -ne $xrayHash) { throw 'Xray archive checksum mismatch.' }
+$xrayDir = Join-Path $app 'xray'
+New-Item -ItemType Directory -Path $xrayDir -Force | Out-Null
+$xray = [IO.Compression.ZipFile]::OpenRead($xrayPath)
+$xrayFiles = @('xray.exe', 'LICENSE', 'geoip.dat', 'geosite.dat')
+try {
+    foreach ($file in $xrayFiles) {
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($xray.GetEntry($file), (Join-Path $xrayDir $file), $true)
+    }
+} finally { $xray.Dispose() }
+
 if ($RunDebug) {
     $running = Start-Process -FilePath $exe -WorkingDirectory $app -WindowStyle Normal -PassThru
     Write-Output "Debug UI started (PID $($running.Id)): $exe"
@@ -104,12 +128,13 @@ try {
             'docs/frpgui-tcp.png' = Join-Path $root 'docs/frpgui-tcp.png'
         }
         foreach ($file in $coreFiles) { $files["frp/$file"] = Join-Path $core $file }
+        foreach ($file in $xrayFiles) { $files["xray/$file"] = Join-Path $xrayDir $file }
         foreach ($file in $files.GetEnumerator()) {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.Value, $file.Key, [IO.Compression.CompressionLevel]::Optimal) | Out-Null
         }
     } finally { $zip.Dispose() }
     $zipSize = (Get-Item -LiteralPath $zipTemp).Length
-    if ($zipSize -gt 15MB) { throw "Offline ZIP exceeds 15 MiB ($zipSize bytes)." }
+    if ($zipSize -gt 40MB) { throw "Offline ZIP exceeds 40 MiB ($zipSize bytes)." }
     Move-Item -LiteralPath $zipTemp -Destination $zipPath -Force
 } finally {
     if (Test-Path -LiteralPath $zipTemp) { Remove-Item -LiteralPath $zipTemp -Force }

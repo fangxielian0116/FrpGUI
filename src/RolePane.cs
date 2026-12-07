@@ -4,6 +4,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using Ui = FrpGui.Controls;
@@ -16,6 +17,13 @@ namespace FrpGui
         private readonly ProfileStore store;
         private readonly ProcessJob job;
         private readonly string executable;
+        private readonly string root;
+        private readonly ProxyPanel proxy;
+        private readonly Func<SystemProxyLease> newLease;
+        private System.Threading.CancellationTokenSource sessionStop, proxyStop;
+        private Task proxyTask = Task.FromResult(0);
+        private SystemProxyLease activeLease;
+        private bool proxyChanging;
         private readonly ComboBox selection = new ComboBox();
         private readonly ContextMenuStrip profileMenu = new ContextMenuStrip();
         private readonly Button manage = Ui.Button("ManageProfiles", "管理 ▾");
@@ -52,11 +60,14 @@ namespace FrpGui
         private ChildProcess child;
         public Task ActiveTask { get; private set; }
 
-        public RolePane(Role role, ProfileStore store, ProcessJob job, string root)
+        public RolePane(Role role, ProfileStore store, ProcessJob job, string root, Func<SystemProxyLease> newLease)
         {
             this.role = role;
             this.store = store;
             this.job = job;
+            this.root = root;
+            this.newLease = newLease;
+            proxy = new ProxyPanel(role);
             executable = Path.Combine(root, "frp", role == Role.Client ? "frpc.exe" : "frps.exe");
             settings = store.Get(role);
             ActiveTask = Task.FromResult(0);
@@ -66,18 +77,28 @@ namespace FrpGui
             Padding = new Padding(17, 12, 17, 15);
             BackColor = Color.White;
 
-            var layout = Ui.Table(1, 4);
+            var layout = Ui.Table(1, 5);
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 159));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 132));
             layout.Controls.Add(BuildToolbar(), 0, 0);
             layout.Controls.Add(BuildConnectionForm(), 0, 1);
+            layout.Controls.Add(proxy, 0, 2);
             if (role == Role.Client)
-                layout.Controls.Add(BuildMappings(), 0, 2);
-            layout.Controls.Add(BuildLog(), 0, 3);
+                layout.Controls.Add(BuildMappings(), 0, 3);
+            var logPanel = BuildLog();
+            layout.Controls.Add(logPanel, 0, role == Role.Client ? 4 : 3);
+            if (role == Role.Server) layout.SetRowSpan(logPanel, 2);
             Controls.Add(layout);
 
+            proxy.Switch.CheckedChanged += ChangeProxy;
+            proxy.Settings.Click += EditProxySettings;
+            proxy.Launch.Click += (s, e) => {
+                try { DesktopPrograms.LaunchAntigravity(proxy.Port); }
+                catch (Exception error) { ShowError("启动 Antigravity", error); }
+            };
             selection.SelectedIndexChanged += (sender, args) => SwitchProfile();
             save.Click += (sender, args) => TrySave();
             action.Click += ToggleCore;
@@ -262,6 +283,7 @@ namespace FrpGui
             {
                 RefreshProfileOptions();
                 var profile = settings.Selected;
+                proxy.LoadProfile(profile);
                 address.Text = profile.Address;
                 port.Text = ConfigText.Number(profile.Port);
                 token.Text = profile.Token;
@@ -321,6 +343,12 @@ namespace FrpGui
             current.HttpPort = ConfigText.OptionalPort(httpPort.Text, "HTTP 入口端口");
             current.HttpsPort = ConfigText.OptionalPort(httpsPort.Text, "HTTPS 入口端口");
             current.Mappings = draftMappings.Select(mapping => mapping.Copy()).ToList();
+            current.ProxyEnabled = proxy.Switch.Checked;
+            current.ProxyPort = proxy.Port;
+            current.PairingCode = proxy.Code;
+            current.DirectRules = proxy.DirectRules;
+            if (current.ProxyEnabled && !ProxyConfig.ValidCode(current.PairingCode))
+                throw new InvalidDataException("请先完成代理配对设置。");
             return current;
         }
 
@@ -519,6 +547,8 @@ namespace FrpGui
             generate.Enabled = !locked && !closing;
             action.Text = running ? "停止" : "启动";
             action.Enabled = !closing && (!locked || (running && !stopping));
+            proxy.Switch.Enabled = !closing && !proxyChanging && (!locked || (running && !stopping));
+            proxy.Settings.Enabled = !closing && !proxyChanging && (!locked || (running && !stopping));
             UpdateMappingActions();
         }
 
@@ -536,11 +566,12 @@ namespace FrpGui
                 return;
             if (!locked)
                 ActiveTask = RunCore();
-            else if (running && !stopping && child != null)
+            else if (running && !stopping)
             {
                 try
                 {
-                    child.Stop();
+                    if (child != null) child.Stop();
+                    sessionStop.Cancel();
                     stopping = true;
                     SetStatus("正在停止", Ui.Quiet);
                     UpdateActions();
@@ -549,17 +580,92 @@ namespace FrpGui
             }
         }
 
+        private async void ChangeProxy(object sender, EventArgs args)
+        {
+            if (loading || proxyChanging) return;
+            proxyChanging = true;
+            UpdateActions();
+            try
+            {
+                if (proxy.Switch.Checked && !ProxyConfig.ValidCode(proxy.Code) && !proxy.Edit(false))
+                {
+                    proxy.Switch.Checked = false;
+                    return;
+                }
+                if (running && !stopping && !closing)
+                {
+                    var profile = CaptureProfile();
+                    Save(profile);
+                    if (profile.ProxyEnabled) StartProxy(profile);
+                    else await StopProxy();
+                }
+                else SetDirty();
+                if (!running || !proxy.Switch.Checked) proxy.SetStatus(proxy.Switch.Checked ? "待启动" : "未启用");
+            }
+            catch (Exception error)
+            {
+                proxy.Switch.Checked = settings.Selected.ProxyEnabled;
+                proxy.SetStatus(error.Message);
+            }
+            finally { proxyChanging = false; UpdateActions(); }
+        }
+
+        private async void EditProxySettings(object sender, EventArgs args)
+        {
+            bool editable = !locked || (running && !stopping && (!proxy.Switch.Checked || proxyTask.IsCompleted));
+            string oldRules = proxy.DirectRules;
+            if (!proxy.Edit(!editable) || closing || stopping || (!editable && oldRules == proxy.DirectRules)) return;
+            if (!locked)
+            {
+                proxy.SetStatus(proxy.Switch.Checked ? "待启动" : "未启用");
+                SetDirty();
+                return;
+            }
+            proxyChanging = true;
+            UpdateActions();
+            try
+            {
+                var profile = CaptureProfile();
+                Save(profile);
+                await StopProxy();
+                if (profile.ProxyEnabled && running && !stopping && !closing) StartProxy(profile);
+                else proxy.SetStatus("未启用");
+            }
+            catch (Exception error) { proxy.SetStatus(error.Message); }
+            finally { proxyChanging = false; UpdateActions(); }
+        }
+
+        private void StartProxy(Profile profile)
+        {
+            proxyStop = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(sessionStop.Token);
+            proxy.SetStatus(role == Role.Client ? "正在启动本地代理" : "等待客户端");
+            activeLease = newLease();
+            var runner = new ProxyRuntime(role, profile, job, root, store.RuntimeDirectory, activeLease, proxy.SetStatus, log.Add);
+            proxyTask = runner.Run(proxyStop.Token);
+        }
+
+        private async Task StopProxy()
+        {
+            var active = proxyStop;
+            if (active == null) return;
+            active.Cancel();
+            await proxyTask;
+            if (proxyStop == active) { proxyStop = null; activeLease = null; active.Dispose(); }
+        }
+
         private async Task RunCore()
         {
             string configPath = null;
             string activeToken = null;
             locked = true;
+            sessionStop = new System.Threading.CancellationTokenSource();
             UpdateActions();
             SetStatus("正在校验", Ui.Quiet);
             try
             {
                 var profile = CaptureProfile();
                 activeToken = profile.Token;
+                if (role == Role.Client && profile.ProxyEnabled) StartProxy(profile);
                 configPath = Path.Combine(store.RuntimeDirectory, "frpgui-" + Guid.NewGuid().ToString("N") + ".toml");
                 File.WriteAllText(configPath, ConfigText.Render(role, profile), new UTF8Encoding(false, true));
                 Action<string> coreLog = line => log.Add(Redact(line, profile.Token));
@@ -575,8 +681,7 @@ namespace FrpGui
                     }
                     verification = await verifier.Completion;
                 }
-                if (closing)
-                    return;
+                if (closing) throw new OperationCanceledException();
                 if (verification != 0)
                     throw new InvalidOperationException("FRP 校验失败，请查看上方的核心输出。");
                 Save(profile);
@@ -586,11 +691,11 @@ namespace FrpGui
                     child = started;
                     running = true;
                     SetStatus("运行中", Color.FromArgb(24, 115, 62));
+                    if (role == Role.Server && profile.ProxyEnabled) StartProxy(profile);
                     UpdateActions();
                     int exit = await started.Completion;
-                    if (closing)
-                        return;
-                    if (stopping)
+                    child = null;
+                    if (stopping || closing)
                     {
                         log.Add("已停止。");
                         SetStatus("已停止", Ui.Quiet);
@@ -610,21 +715,28 @@ namespace FrpGui
                     log.Add(Redact(error.Message, activeToken));
                 }
             }
-            finally
+            // A failed/disconnected FRP control process must not take down the client's direct proxy.
+            if (role == Role.Client && proxyStop != null && !proxyTask.IsCompleted && !closing && !stopping)
             {
-                child = null;
-                running = stopping = locked = false;
-                if (configPath != null)
-                    ProfileStore.TryDelete(configPath);
-                if (!IsDisposed)
-                {
-                    RefreshLog();
-                    UpdateActions();
-                }
+                running = true;
+                UpdateActions();
+                await Task.WhenAny(proxyTask, Task.Delay(-1, sessionStop.Token));
+                if (stopping && !closing) SetStatus("已停止", Ui.Quiet);
+            }
+            await StopProxy();
+            sessionStop.Dispose();
+            sessionStop = null;
+            child = null;
+            running = stopping = locked = false;
+            if (configPath != null) ProfileStore.TryDelete(configPath);
+            if (!IsDisposed)
+            {
+                RefreshLog();
+                UpdateActions();
             }
         }
 
-        private static string Redact(string text, string secret)
+        internal static string Redact(string text, string secret)
         {
             if (String.IsNullOrEmpty(secret))
                 return text;
@@ -635,6 +747,14 @@ namespace FrpGui
         public void BeginShutdown()
         {
             closing = true;
+            proxy.Launch.Enabled = false;
+            if (sessionStop != null) sessionStop.Cancel();
+            // Logoff can end the message loop before asynchronous cleanup resumes.
+            if (activeLease != null)
+            {
+                try { activeLease.Suspend(); }
+                catch (Exception error) { log.Add("系统代理恢复失败：" + error.Message); }
+            }
             UpdateActions();
         }
 
@@ -644,7 +764,8 @@ namespace FrpGui
             if (snapshot == null)
                 return;
             logText.Text = snapshot;
-            logText.SelectionStart = logText.TextLength;
+            int lastBreak = snapshot.LastIndexOf('\n');
+            logText.SelectionStart = lastBreak + 1;
             logText.ScrollToCaret();
             copyLog.Enabled = logText.TextLength > 0;
         }
@@ -664,18 +785,32 @@ namespace FrpGui
             base.Dispose(disposing);
         }
 
-        private sealed class LogBuffer
+        internal sealed class LogBuffer
         {
+            private static readonly Regex ManagedConnection = new Regex(@"\[frpgui-[0-9a-fA-F]{24}\] get a user connection \[[^\]]+\]\s*$");
+            private static readonly Regex Timestamp = new Regex(@"^\d{4}[-/]\d\d[-/]\d\d[ T]\d\d:\d\d:\d\d(?:\.\d+)?\s+");
             private readonly Queue<string> lines = new Queue<string>();
+            private string lastLine, lastMessage;
+            private int occurrences;
             private int version;
+
+            private string LastEntry { get { return occurrences > 1 ? lastLine + "（共 " + occurrences + " 次）" : lastLine; } }
 
             public void Add(string line)
             {
+                if (line.Contains("[I]") && line.Contains("get a user connection") && ManagedConnection.IsMatch(line)) return;
+                string message = Timestamp.Replace(line, "");
                 lock (lines)
                 {
-                    if (lines.Count == 300)
-                        lines.Dequeue();
-                    lines.Enqueue(line.Length > 1500 ? line.Substring(0, 1500) : line);
+                    if (lastMessage == message) occurrences++;
+                    else
+                    {
+                        if (lines.Count >= 299) lines.Dequeue();
+                        if (lastLine != null) lines.Enqueue(LastEntry);
+                        lastLine = line.Length > 1500 ? line.Substring(0, 1500) : line;
+                        lastMessage = message;
+                        occurrences = 1;
+                    }
                     version++;
                 }
             }
@@ -687,7 +822,7 @@ namespace FrpGui
                     if (seen == version)
                         return null;
                     seen = version;
-                    return String.Join(Environment.NewLine, lines);
+                    return String.Join(Environment.NewLine, lines.Concat(new[] { LastEntry }));
                 }
             }
         }

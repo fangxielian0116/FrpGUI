@@ -30,7 +30,7 @@ $options = @('/nologo', '/target:exe', '/langversion:5', '/platform:x64', '/code
     '/main:FrpGui.Smoke', "/win32manifest:$(Join-Path $source 'app.manifest')", "/out:$runner",
     "/win32icon:$(Join-Path $source 'FrpGUI.ico')",
     '/reference:System.dll', '/reference:System.Core.dll', '/reference:System.Drawing.dll',
-    '/reference:System.Windows.Forms.dll', '/reference:System.Runtime.Serialization.dll')
+    '/reference:System.Windows.Forms.dll', '/reference:System.Runtime.Serialization.dll', '/reference:System.Web.Extensions.dll')
 & $compiler @options @files
 if ($LASTEXITCODE -ne 0) { throw 'Could not compile the smoke test.' }
 Copy-Item -LiteralPath (Join-Path $source 'FrpGUI.exe.config') -Destination "$runner.config"
