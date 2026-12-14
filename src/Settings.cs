@@ -290,6 +290,7 @@ namespace FrpGui
             {
                 result.AppendLine("serverAddr = " + Quote(profile.Address));
                 result.AppendLine("serverPort = " + Number(profile.Port));
+                result.AppendLine("transport.tcpMux = false");
                 if (profile.ProxyEnabled)
                     result.AppendLine("loginFailExit = false");
             }
@@ -297,6 +298,8 @@ namespace FrpGui
             {
                 result.AppendLine("bindAddr = " + Quote(profile.Address));
                 result.AppendLine("bindPort = " + Number(profile.Port));
+                result.AppendLine("transport.tcpMux = false");
+                result.AppendLine("transport.maxPoolCount = 16");
                 if (profile.HttpPort.HasValue)
                     result.AppendLine("vhostHTTPPort = " + Number(profile.HttpPort.Value));
                 if (profile.HttpsPort.HasValue)

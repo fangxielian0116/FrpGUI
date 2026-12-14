@@ -46,30 +46,5 @@ namespace FrpGui
             }
             return null;
         }
-
-        public static ProcessStartInfo Antigravity(string path, int port)
-        {
-            string url = "http://127.0.0.1:" + ConfigText.Number(port);
-            var start = new ProcessStartInfo(path, "--proxy-server=" + url)
-                { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(path) };
-            start.EnvironmentVariables["HTTP_PROXY"] = url;
-            start.EnvironmentVariables["HTTPS_PROXY"] = url;
-            start.EnvironmentVariables["NO_PROXY"] = "localhost,127.0.0.1,::1";
-            return start;
-        }
-
-        public static void LaunchAntigravity(int port)
-        {
-            var path = Find("Antigravity");
-            if (path == null) throw new FileNotFoundException("未找到 Antigravity.exe，请检查安装目录或桌面快捷方式。");
-            var processes = Process.GetProcessesByName("Antigravity");
-            try
-            {
-                if (processes.Length != 0)
-                    throw new InvalidOperationException("Antigravity 已运行。请完全退出后再点击此按钮，以使用当前代理端口。");
-            }
-            finally { foreach (var process in processes) process.Dispose(); }
-            using (Process.Start(Antigravity(path, port))) { }
-        }
     }
 }

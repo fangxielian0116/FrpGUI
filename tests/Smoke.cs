@@ -39,12 +39,6 @@ namespace FrpGui
         [STAThread]
         private static int Main(string[] args)
         {
-            if (args.Length == 1 && args[0].StartsWith("--proxy-server="))
-            {
-                Console.WriteLine(String.Join("|", args[0], Environment.GetEnvironmentVariable("HTTP_PROXY"),
-                    Environment.GetEnvironmentVariable("HTTPS_PROXY"), Environment.GetEnvironmentVariable("NO_PROXY")));
-                return 0;
-            }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             string root = Path.GetFullPath(args[0]);
@@ -96,7 +90,7 @@ namespace FrpGui
             }
             TestRecovery(root);
             TestWinInetSession();
-            TestLogAndLauncher();
+            TestLogFilter();
             if (!serverOnly) await TestRouting(root);
 
             ProfileMenu(client, 0, "新建配置", "验收配置");
@@ -260,7 +254,7 @@ namespace FrpGui
             Check(fake.Current.Matches(fake.Original) && !File.Exists(Path.Combine(dir, "restore.json")), "Crash recovery");
         }
 
-        private static void TestLogAndLauncher()
+        private static void TestLogFilter()
         {
             var buffer = new RolePane.LogBuffer();
             buffer.Add("2026-01-01 12:00:00.001 [I] [proxy/stcp.go:100] [session] [frpgui-1234567890ABCDEF12345678] get a user connection [127.0.0.1:12345]");
@@ -270,18 +264,7 @@ namespace FrpGui
             int version = 0;
             string text = buffer.Read(ref version);
             Check(!text.Contains("frpgui-") && text.Contains("共 2 次") && text.Contains("[web]"), "Filter managed probe logs only");
-            var launch = DesktopPrograms.Antigravity(Application.ExecutablePath, 19876);
-            launch.RedirectStandardOutput = true;
-            launch.CreateNoWindow = true;
-            using (var process = Process.Start(launch))
-            {
-                string output = process.StandardOutput.ReadToEnd().Trim();
-                process.WaitForExit();
-                const string endpoint = "http://127.0.0.1:19876";
-                Check(process.ExitCode == 0 && output == "--proxy-server=" + endpoint + "|" + endpoint + "|" + endpoint +
-                    "|localhost,127.0.0.1,::1", "Launcher child receives current port and environment");
-            }
-            Console.WriteLine("LOG FILTER AND LAUNCHER CHILD PROCESS PASSED");
+            Console.WriteLine("LOG FILTER PASSED");
         }
 
         private static async Task TestRouting(string root)
@@ -292,7 +275,8 @@ namespace FrpGui
             var routing = new ProxyRouting(ProxyRouting.Import(fixture) + "\nhttps://team.example/path\n2001:db8::/32");
             Check(routing.RulesText.Contains("keyword:my-media") && !routing.RulesText.Contains("restricted.test"), "Import only unconditional rules");
             var bypass = routing.WindowsBypass().Split(';');
-            Check(bypass.Contains("*.delivery.mp.microsoft.com") && bypass.Contains("licensing.mp.microsoft.com") &&
+            Check(bypass.Contains("*.mp.microsoft.com") && bypass.Contains("storeedge.microsoft.com") &&
+                bypass.Contains("oneocsp.microsoft.com") && bypass.Contains("*.digicert.com") &&
                 bypass.Contains("*.team.example") && !bypass.Contains("*.microsoft.com"), "Store and custom WinINet exceptions");
             int entry = FreeTcpPort(), exit = FreeTcpPort();
             var json = new JavaScriptSerializer();
@@ -322,7 +306,10 @@ namespace FrpGui
                     }
                     for (int i = 0; i < 60 && (!CanConnect(entry) || !CanConnect(exit)); i++) await Task.Delay(100);
                     foreach (string host in new[] { "www.baidu.com", "10.0.0.1", "223.5.5.5", "resolved.example.test", "sub.office.example",
-                        "www.my-media.test", "team.example", "8.8.4.4", "licensing.mp.microsoft.com", "test.dl.delivery.mp.microsoft.com", "www.google.com", "8.8.8.8" })
+                        "www.my-media.test", "team.example", "8.8.4.4", "storeedge.microsoft.com", "licensing.md.mp.microsoft.com",
+                        "oneocsp.microsoft.com", "ocsp.digicert.com",
+                        "licensing.mp.microsoft.com", "test.dl.delivery.mp.microsoft.com",
+                        "www.google.com", "api.openai.com", "chatgpt.com", "8.8.8.8" })
                     {
                         using (var socket = new TcpClient())
                         {
@@ -333,7 +320,7 @@ namespace FrpGui
                             using (var reader = new StreamReader(stream))
                             {
                                 var read = reader.ReadToEndAsync();
-                                string expected = host == "www.google.com" || host == "8.8.8.8" ? "TUNNEL" : "DIRECT";
+                                string expected = host == "www.google.com" || host == "api.openai.com" || host == "chatgpt.com" || host == "8.8.8.8" ? "TUNNEL" : "DIRECT";
                                 Check(await Task.WhenAny(read, Task.Delay(5000)) == read && (await read).EndsWith(expected),
                                     "Unexpected outbound for " + host + ", expected " + expected);
                             }
@@ -409,14 +396,13 @@ namespace FrpGui
             Click(server, "ToggleCore");
             await Until(() => CanConnect(visitor), "Visitor has bound local port", server);
             await Task.Delay(1750);
-            Check(ServerInternet.Current.Matches(ServerInternet.Original) && !Find<Button>(server, "LaunchAntigravity").Enabled,
+            Check(ServerInternet.Current.Matches(ServerInternet.Original) && server.Controls.Find("LaunchAntigravity", true).Length == 0,
                 "Listening router alone does not switch system settings for a wrong pairing");
             Click(server, "ToggleCore");
             await server.ActiveTask;
             Dialog("代理设置", () => Click(server, "ProxySettings"), form => Fill(form, "PairingCode", code));
             Click(server, "ToggleCore");
             await Until(() => ServerInternet.Current.Server == "127.0.0.1:" + visitor, "Paired visitor", server);
-            Check(Find<Button>(server, "LaunchAntigravity").Enabled, "Proxy-ready launcher available");
             Dialog("代理设置", () => Click(server, "ProxySettings"), form =>
                 Find<TextBox>(form, "DirectRules").AppendText(Environment.NewLine + "live-edit.example"));
             await Until(() => (ServerInternet.Current.Bypass ?? "").Split(';').Contains("*.live-edit.example"), "Apply whitelist while running", server);

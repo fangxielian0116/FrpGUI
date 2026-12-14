@@ -95,10 +95,6 @@ namespace FrpGui
 
             proxy.Switch.CheckedChanged += ChangeProxy;
             proxy.Settings.Click += EditProxySettings;
-            proxy.Launch.Click += (s, e) => {
-                try { DesktopPrograms.LaunchAntigravity(proxy.Port); }
-                catch (Exception error) { ShowError("启动 Antigravity", error); }
-            };
             selection.SelectedIndexChanged += (sender, args) => SwitchProfile();
             save.Click += (sender, args) => TrySave();
             action.Click += ToggleCore;
@@ -747,7 +743,6 @@ namespace FrpGui
         public void BeginShutdown()
         {
             closing = true;
-            proxy.Launch.Enabled = false;
             if (sessionStop != null) sessionStop.Cancel();
             // Logoff can end the message loop before asynchronous cleanup resumes.
             if (activeLease != null)

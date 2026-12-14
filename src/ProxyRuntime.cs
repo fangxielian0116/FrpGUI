@@ -33,9 +33,11 @@ namespace FrpGui
             text.AppendLine("serverAddr = " + ConfigText.Quote(address));
             text.AppendLine("serverPort = " + ConfigText.Number(profile.Port));
             text.AppendLine("auth.token = " + ConfigText.Quote(profile.Token));
+            text.AppendLine("transport.tcpMux = false");
+            bool visitor = role == Role.Server;
+            if (!visitor) text.AppendLine("transport.poolCount = 8");
             text.AppendLine("loginFailExit = false");
             text.AppendLine("log.disablePrintColor = true");
-            bool visitor = role == Role.Server;
             text.AppendLine(visitor ? "[[visitors]]" : "[[proxies]]");
             text.AppendLine("name = " + ConfigText.Quote(visitor ? name + "-visitor" : name));
             text.AppendLine("type = \"stcp\"");

@@ -10,7 +10,6 @@ namespace FrpGui
         private readonly Role role;
         internal readonly CheckBox Switch = new CheckBox { Name = "ProxyEnabled", AutoSize = true, Anchor = AnchorStyles.Left };
         internal readonly Button Settings = FrpGui.Controls.Button("ProxySettings", "设置");
-        internal readonly Button Launch = FrpGui.Controls.Button("LaunchAntigravity", "启动 Antigravity");
         private readonly Label state = FrpGui.Controls.Label("");
         private readonly Label endpoint = FrpGui.Controls.Label("");
         internal int Port { get; private set; }
@@ -37,8 +36,6 @@ namespace FrpGui
             state.Name = "ProxyStatus";
             Controls.Add(Switch, 0, 0);
             var actions = FrpGui.Controls.Actions();
-            Launch.Enabled = false;
-            actions.Controls.Add(Launch);
             actions.Controls.Add(Settings);
             Controls.Add(actions, 1, 0);
             Controls.Add(state, 0, 1);
@@ -71,7 +68,6 @@ namespace FrpGui
             state.ForeColor = text.Contains("已开启") ? Color.DarkGreen : FrpGui.Controls.Quiet;
             endpoint.Text = "127.0.0.1:" + ConfigText.Number(Port);
             endpoint.Visible = Switch.Checked;
-            Launch.Enabled = ready && Switch.Checked;
         }
 
         public bool Edit(bool readOnly)

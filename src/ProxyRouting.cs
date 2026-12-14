@@ -9,14 +9,20 @@ namespace FrpGui
 {
     internal sealed class ProxyRouting
     {
-        // Store acquisition, sign-in, licensing and Delivery Optimization endpoints.
+        // Store acquisition, sign-in, licensing, PKI/OCSP/CRL, CDN, Xbox entitlements and NCSI endpoints.
         private static readonly string[] StoreDomains = {
-            "displaycatalog.mp.microsoft.com", "purchase.md.mp.microsoft.com", "purchase.mp.microsoft.com", "licensing.mp.microsoft.com",
-            "storeedgefd.dsx.mp.microsoft.com", "livetileedge.dsx.mp.microsoft.com", "delivery.mp.microsoft.com",
-            "prod.do.dsp.mp.microsoft.com", "update.microsoft.com", "windowsupdate.com", "share.microsoft.com",
-            "storecatalogrevocation.storequality.microsoft.com", "tsfe.trafficshaping.dsp.mp.microsoft.com",
-            "login.live.com", "account.live.com", "login.microsoftonline.com", "clientconfig.passport.net",
-            "img-prod-cms-rt-microsoft-com.akamaized.net", "img-s-msn-com.akamaized.net", "store-images.s-microsoft.com"
+            "mp.microsoft.com", "dse.microsoft.com", "storeedge.microsoft.com", "onestore.microsoft.com", "apps.microsoft.com",
+            "storequality.microsoft.com", "update.microsoft.com", "windowsupdate.com", "share.microsoft.com",
+            "manifests.microsoft.com", "store-images.microsoft.com", "mobilling.microsoft.com", "go.microsoft.com", "aka.ms",
+            "data.microsoft.com", "iris.microsoft.com", "www.microsoft.com", "caissuers.microsoft.com",
+            "oneocsp.microsoft.com", "crl.microsoft.com", "crl2.microsoft.com", "digicert.com", "msocsp.com",
+            "cem.services.microsoft.com", "sfdataservice.microsoft.com", "cdn.winget.microsoft.com",
+            "account.microsoft.com", "login.microsoft.com", "login.live.com", "account.live.com",
+            "officeapps.live.com", "storage.live.com", "login.microsoftonline.com", "login.windows.net",
+            "graph.microsoft.com", "clientconfig.passport.net", "msftauth.net", "msauth.net", "msidentity.com", "s-microsoft.com",
+            "img-prod-cms-rt-microsoft-com.akamaized.net", "img-s-msn-com.akamaized.net",
+            "xboxlive.com", "xboxservices.com", "live.xbox.com", "msftconnecttest.com", "msftncsi.com",
+            "myapp.com", "yyb.qq.com", "chinatvpay.com"
         };
         private readonly List<string> domains = new List<string>(), ips = new List<string>();
 
@@ -88,7 +94,10 @@ namespace FrpGui
             };
             var rules = new List<object> {
                 new { type = "field", domain = directDomains, outboundTag = "direct" },
-                new { type = "field", domain = new[] { "geosite:google" }, outboundTag = "tunnel" },
+                new { type = "field", domain = new[] {
+                    "geosite:google", "geosite:openai", "geosite:anthropic",
+                    "domain:openai.com", "domain:chatgpt.com", "domain:oaistatic.com", "domain:oaiusercontent.com", "domain:sora.com"
+                }, outboundTag = "tunnel" },
                 new { type = "field", domain = new[] { "geosite:private", "geosite:cn", "domain:cn", "domain:local", "regexp:^[^.]+$" }, outboundTag = "direct" },
                 new { type = "field", ip = ips.Concat(new[] { "geoip:private", "geoip:cn" }).ToArray(), outboundTag = "direct" }
             };

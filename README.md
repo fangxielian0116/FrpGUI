@@ -43,8 +43,6 @@ FrpGUI 自动建立私有 STCP 隧道，现有的 FRP 连接端口即可使用�
 
 「服务端 → 设置 → 直连白名单」只显示额外规则。每行可填一个域名、网址、IP 或 CIDR 网段。网址按主机名匹配，普通域名包含子域，`keyword:文字` 匹配域名中的关键词。手动指定的直连域名优先。首次打开尚未配置白名单的服务端配置时，程序会尝试读取本机 v2rayN 的直连规则，也可点击「从 v2rayN 导入」选择 `binConfigs/config.json`。运行中修改并确定后，代理分流会重新启动，普通端口映射继续运行。[微软商店网络端点](https://learn.microsoft.com/en-us/intune/fundamentals/endpoints)
 
-代理就绪后，点击「启动 Antigravity」即可用本页显示的端口启动程序。启动按钮设置本次进程的 HTTP 和 HTTPS 代理，并传入 Chromium 代理参数。已打开 Antigravity 时，请先完全退出再从此按钮启动。
-
 关闭代理或从托盘退出时，FrpGUI 恢复之前的 Windows 代理配置；如果已手动更改，优先保留手动设置。服务端失去客户端时先恢复原设置，重连后自动切回。异常退出后重新打开 FrpGUI 可恢复遗留设置。恢复记录保存在当前账户的 `%LOCALAPPDATA%\FrpGUI\SystemProxy` 下。
 
 ### 让电脑 A 访问电脑 B 的 TCP 端口
