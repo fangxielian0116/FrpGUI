@@ -9,6 +9,7 @@ namespace FrpGui
     {
         private readonly Role role;
         internal readonly CheckBox Switch = new CheckBox { Name = "ProxyEnabled", AutoSize = true, Anchor = AnchorStyles.Left };
+        internal readonly Button Clear = FrpGui.Controls.Button("ClearSystemProxy", "清理系统代理");
         internal readonly Button Settings = FrpGui.Controls.Button("ProxySettings", "设置");
         private readonly Label state = FrpGui.Controls.Label("");
         private readonly Label endpoint = FrpGui.Controls.Label("");
@@ -36,6 +37,7 @@ namespace FrpGui
             state.Name = "ProxyStatus";
             Controls.Add(Switch, 0, 0);
             var actions = FrpGui.Controls.Actions();
+            actions.Controls.Add(Clear);
             actions.Controls.Add(Settings);
             Controls.Add(actions, 1, 0);
             Controls.Add(state, 0, 1);

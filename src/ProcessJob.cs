@@ -53,6 +53,9 @@ namespace FrpGui
 
             if (xray)
                 process.StartInfo.EnvironmentVariables["XRAY_LOCATION_ASSET"] = Path.GetDirectoryName(executable);
+            // Never let managed FRP/Xray child processes inherit user proxy env vars and loop back.
+            foreach (var name in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY" })
+                process.StartInfo.EnvironmentVariables.Remove(name);
             DataReceivedEventHandler onOutput = (sender, args) =>
             {
                 if (args.Data != null)

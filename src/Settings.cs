@@ -44,6 +44,10 @@ namespace FrpGui
         [DataMember(EmitDefaultValue = false)] public int? ProxyPort;
         [DataMember(EmitDefaultValue = false)] public string PairingCode;
         [DataMember(EmitDefaultValue = false)] public string DirectRules;
+        [DataMember(EmitDefaultValue = false)] public bool SyncEnabled;
+        [DataMember(EmitDefaultValue = false)] public string SyncProvider;
+        [DataMember(EmitDefaultValue = false)] public string SyncToken;
+        [DataMember(EmitDefaultValue = false)] public string SyncGistId;
         public int LocalProxyPort { get { return ProxyPort ?? 17890; } }
         [DataMember] public List<Mapping> Mappings;
 
@@ -283,16 +287,20 @@ namespace FrpGui
             return result.Append('"').ToString();
         }
 
-        public static string Render(Role role, Profile profile)
+        public static string Render(Role role, Profile profile, string addressOverride = null)
         {
             var result = new StringBuilder();
             if (role == Role.Client)
             {
-                result.AppendLine("serverAddr = " + Quote(profile.Address));
+                result.AppendLine("serverAddr = " + Quote(String.IsNullOrWhiteSpace(addressOverride) ? profile.Address : addressOverride));
                 result.AppendLine("serverPort = " + Number(profile.Port));
                 result.AppendLine("transport.tcpMux = false");
-                if (profile.ProxyEnabled)
+                if (profile.ProxyEnabled || profile.SyncEnabled)
+                {
                     result.AppendLine("loginFailExit = false");
+                    result.AppendLine("transport.heartbeatInterval = 15");
+                    result.AppendLine("transport.heartbeatTimeout = 45");
+                }
             }
             else
             {

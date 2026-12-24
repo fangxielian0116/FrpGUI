@@ -22,7 +22,13 @@ namespace FrpGui
         private readonly Func<SystemProxyLease> newLease;
         private System.Threading.CancellationTokenSource sessionStop, proxyStop;
         private Task proxyTask = Task.FromResult(0);
+        private Task syncTask = Task.FromResult(0);
         private SystemProxyLease activeLease;
+        private ProxyRuntime activeProxyRuntime;
+        private System.Threading.SemaphoreSlim clientSyncWake;
+        private readonly object runtimeSync = new object();
+        private string currentClientAddress;
+        private bool restartingCore;
         private bool proxyChanging;
         private readonly ComboBox selection = new ComboBox();
         private readonly ContextMenuStrip profileMenu = new ContextMenuStrip();
@@ -30,6 +36,8 @@ namespace FrpGui
         private readonly Button save = Ui.Button("SaveProfile", "保存");
         private readonly Button action = Ui.Button("ToggleCore", "启动", true);
         private readonly Label status = Ui.Label("●  已停止");
+        private readonly Label syncStatus = Ui.Label("");
+        private readonly Button syncButton = Ui.Button("DynamicSync", "动态地址");
         private readonly TextBox address;
         private readonly TextBox port = Ui.Field("ConnectionPort", "连接端口", 5);
         private readonly TextBox token = Ui.Field("Token", "令牌", 1024);
@@ -50,6 +58,10 @@ namespace FrpGui
 
         private RoleSettings settings;
         private List<Mapping> draftMappings;
+        private bool syncEnabled;
+        private string syncProvider;
+        private string syncToken;
+        private string syncGistId;
         private bool loading;
         private bool dirty;
         private bool locked;
@@ -94,7 +106,9 @@ namespace FrpGui
             Controls.Add(layout);
 
             proxy.Switch.CheckedChanged += ChangeProxy;
+            proxy.Clear.Click += ClearProxy;
             proxy.Settings.Click += EditProxySettings;
+            syncButton.Click += (sender, args) => EditAddressSync();
             selection.SelectedIndexChanged += (sender, args) => SwitchProfile();
             save.Click += (sender, args) => TrySave();
             action.Click += ToggleCore;
@@ -156,9 +170,23 @@ namespace FrpGui
             form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55));
             form.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 124));
             form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45));
-            var heading = Ui.Heading(isClient ? "连接设置" : "监听设置");
-            form.Controls.Add(heading, 0, 0);
-            form.SetColumnSpan(heading, 4);
+            var header = Ui.Table(2, 1);
+            header.AutoSize = true;
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            header.Controls.Add(Ui.Heading(isClient ? "连接设置" : "监听设置"), 0, 0);
+            var syncTools = Ui.Actions();
+            syncTools.Anchor = AnchorStyles.Right;
+            syncStatus.Name = "SyncStatus";
+            syncStatus.ForeColor = Ui.Quiet;
+            syncStatus.Margin = new Padding(0, 6, 8, 0);
+            syncButton.Margin = Padding.Empty;
+            syncButton.MinimumSize = new Size(74, 28);
+            syncTools.Controls.Add(syncStatus);
+            syncTools.Controls.Add(syncButton);
+            header.Controls.Add(syncTools, 1, 0);
+            form.Controls.Add(header, 0, 0);
+            form.SetColumnSpan(header, 4);
             form.Controls.Add(Ui.Label(isClient ? "服务端地址" : "监听地址"), 0, 1);
             form.Controls.Add(address, 1, 1);
             form.Controls.Add(Ui.Label("连接端口"), 2, 1);
@@ -285,11 +313,16 @@ namespace FrpGui
                 token.Text = profile.Token;
                 httpPort.Text = PortText(profile.HttpPort);
                 httpsPort.Text = PortText(profile.HttpsPort);
+                syncEnabled = profile.SyncEnabled;
+                syncProvider = profile.SyncProvider;
+                syncToken = profile.SyncToken;
+                syncGistId = profile.SyncGistId;
                 draftMappings = profile.Mappings.Select(mapping => mapping.Copy()).ToList();
                 ShowToken(false);
                 RefreshMappings(null);
                 dirty = false;
                 SetStatus("已停止", Ui.Quiet);
+                RefreshSyncBadge(null, false);
             }
             finally { loading = false; }
             UpdateActions();
@@ -333,7 +366,10 @@ namespace FrpGui
         private Profile CaptureProfile()
         {
             var current = settings.Selected.Copy();
-            current.Address = ConfigText.Host(address.Text, role == Role.Client ? "服务端地址" : "监听地址", role == Role.Server);
+            string rawAddress = address.Text;
+            if (role == Role.Client && syncEnabled && String.IsNullOrWhiteSpace(rawAddress))
+                rawAddress = "127.0.0.1";
+            current.Address = ConfigText.Host(rawAddress, role == Role.Client ? "服务端地址" : "监听地址", role == Role.Server);
             current.Port = ConfigText.Port(port.Text, "连接端口");
             current.Token = token.Text;
             current.HttpPort = ConfigText.OptionalPort(httpPort.Text, "HTTP 入口端口");
@@ -343,9 +379,64 @@ namespace FrpGui
             current.ProxyPort = proxy.Port;
             current.PairingCode = proxy.Code;
             current.DirectRules = proxy.DirectRules;
+            current.SyncEnabled = syncEnabled;
+            current.SyncProvider = syncEnabled ? AddressSyncClient.NormalizeProvider(syncProvider) : syncProvider;
+            current.SyncToken = syncToken;
+            current.SyncGistId = syncGistId;
             if (current.ProxyEnabled && !ProxyConfig.ValidCode(current.PairingCode))
                 throw new InvalidDataException("请先完成代理配对设置。");
+            if (current.SyncEnabled)
+            {
+                if (String.IsNullOrWhiteSpace(current.SyncToken) || !AddressSyncClient.ValidGistId(current.SyncGistId))
+                    throw new InvalidDataException("请先在「动态地址」中填写有效的 Gitee 令牌和代码片段 ID。");
+                if (String.IsNullOrEmpty(current.Token))
+                    throw new InvalidDataException("启用动态地址同步前，请先填写 FRP 令牌。");
+            }
             return current;
+        }
+
+        private void EditAddressSync()
+        {
+            var current = new AddressSyncDialog.Result
+            {
+                Enabled = syncEnabled,
+                Provider = syncProvider,
+                Token = syncToken,
+                GistId = syncGistId
+            };
+            var edited = AddressSyncDialog.Edit(FindForm(), role, current, token.Text, locked || closing);
+            if (edited == null || locked || closing)
+                return;
+            syncEnabled = edited.Enabled;
+            syncProvider = edited.Provider;
+            syncToken = edited.Token;
+            syncGistId = edited.GistId;
+            RefreshSyncBadge(null, false);
+            SetDirty();
+        }
+
+        private void RefreshSyncBadge(string runtimeText, bool active)
+        {
+            if (IsDisposed) return;
+            Action apply = () =>
+            {
+                if (IsDisposed) return;
+                if (!syncEnabled)
+                {
+                    syncStatus.Text = "";
+                    syncStatus.Visible = false;
+                    return;
+                }
+                syncStatus.Visible = true;
+                syncStatus.Text = String.IsNullOrEmpty(runtimeText) ? "●  Gitee 动态 IP" : "●  " + runtimeText;
+                syncStatus.ForeColor = active ? Color.FromArgb(24, 115, 62) : Ui.Quiet;
+            };
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated)
+                    try { BeginInvoke(apply); } catch (InvalidOperationException) { }
+            }
+            else apply();
         }
 
         private void Save(Profile profile)
@@ -541,9 +632,11 @@ namespace FrpGui
             save.Enabled = !locked && dirty && !closing;
             address.ReadOnly = port.ReadOnly = token.ReadOnly = httpPort.ReadOnly = httpsPort.ReadOnly = locked || closing;
             generate.Enabled = !locked && !closing;
+            syncButton.Enabled = !closing;
             action.Text = running ? "停止" : "启动";
             action.Enabled = !closing && (!locked || (running && !stopping));
             proxy.Switch.Enabled = !closing && !proxyChanging && (!locked || (running && !stopping));
+            proxy.Clear.Enabled = !closing && !proxyChanging && (!locked || (running && !stopping));
             proxy.Settings.Enabled = !closing && !proxyChanging && (!locked || (running && !stopping));
             UpdateMappingActions();
         }
@@ -566,9 +659,15 @@ namespace FrpGui
             {
                 try
                 {
-                    if (child != null) child.Stop();
-                    sessionStop.Cancel();
-                    stopping = true;
+                    ChildProcess toStop;
+                    lock (runtimeSync)
+                    {
+                        stopping = true;
+                        restartingCore = false;
+                        toStop = child;
+                    }
+                    if (toStop != null) toStop.Stop();
+                    if (sessionStop != null) sessionStop.Cancel();
                     SetStatus("正在停止", Ui.Quiet);
                     UpdateActions();
                 }
@@ -606,6 +705,34 @@ namespace FrpGui
             finally { proxyChanging = false; UpdateActions(); }
         }
 
+        private async void ClearProxy(object sender, EventArgs args)
+        {
+            if (loading || proxyChanging || closing) return;
+            proxyChanging = true;
+            UpdateActions();
+            try
+            {
+                if (proxyStop != null)
+                {
+                    if (proxy.Switch.Checked)
+                    {
+                        bool previous = loading;
+                        loading = true;
+                        try { proxy.Switch.Checked = false; }
+                        finally { loading = previous; }
+                    }
+                    await StopProxy();
+                    if (running && !stopping && !closing)
+                        Save(CaptureProfile());
+                }
+                using (var lease = newLease()) lease.Clear();
+                proxy.SetStatus("已清理系统代理");
+                log.Add("已清理 Windows 系统代理。");
+            }
+            catch (Exception error) { ShowError("清理系统代理", error); }
+            finally { proxyChanging = false; UpdateActions(); }
+        }
+
         private async void EditProxySettings(object sender, EventArgs args)
         {
             bool editable = !locked || (running && !stopping && (!proxy.Switch.Checked || proxyTask.IsCompleted));
@@ -636,7 +763,13 @@ namespace FrpGui
             proxyStop = System.Threading.CancellationTokenSource.CreateLinkedTokenSource(sessionStop.Token);
             proxy.SetStatus(role == Role.Client ? "正在启动本地代理" : "等待客户端");
             activeLease = newLease();
-            var runner = new ProxyRuntime(role, profile, job, root, store.RuntimeDirectory, activeLease, proxy.SetStatus, log.Add);
+            string effectiveAddress;
+            lock (runtimeSync) effectiveAddress = currentClientAddress ?? profile.Address;
+            Action wakeHint = role == Role.Client && AddressSyncClient.IsConfigured(profile)
+                ? (Action)SignalClientSyncWake : null;
+            var runner = new ProxyRuntime(role, profile, job, root, store.RuntimeDirectory, activeLease,
+                proxy.SetStatus, log.Add, effectiveAddress, wakeHint);
+            lock (runtimeSync) activeProxyRuntime = runner;
             proxyTask = runner.Run(proxyStop.Token);
         }
 
@@ -646,61 +779,305 @@ namespace FrpGui
             if (active == null) return;
             active.Cancel();
             await proxyTask;
-            if (proxyStop == active) { proxyStop = null; activeLease = null; active.Dispose(); }
+            if (proxyStop == active)
+            {
+                lock (runtimeSync) activeProxyRuntime = null;
+                proxyStop = null;
+                activeLease = null;
+                active.Dispose();
+            }
+        }
+
+        private void SignalClientSyncWake()
+        {
+            var signal = clientSyncWake;
+            if (signal == null) return;
+            try { signal.Release(); }
+            catch (System.Threading.SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
+        }
+
+        private void PersistSyncedAddress(string newIp)
+        {
+            if (IsDisposed) return;
+            Action apply = () =>
+            {
+                if (IsDisposed) return;
+                bool previous = loading;
+                loading = true;
+                try { address.Text = newIp; }
+                finally { loading = previous; }
+                try
+                {
+                    var updated = settings.Copy();
+                    var active = updated.Profiles.FirstOrDefault(item => item.Id == updated.SelectedId);
+                    if (active != null && !String.Equals(active.Address, newIp, StringComparison.Ordinal))
+                    {
+                        active.Address = newIp;
+                        store.Save(role, updated);
+                        settings = updated;
+                    }
+                }
+                catch (Exception error) { log.Add("保存同步后的服务端地址失败：" + error.Message); }
+            };
+            if (InvokeRequired)
+            {
+                if (IsHandleCreated)
+                    try { BeginInvoke(apply); } catch (InvalidOperationException) { }
+            }
+            else apply();
+        }
+
+        private void SwitchClientAddress(string newIp)
+        {
+            ChildProcess toStop = null;
+            ProxyRuntime proxyToUpdate = null;
+            lock (runtimeSync)
+            {
+                if (stopping || closing || !running || String.Equals(currentClientAddress, newIp, StringComparison.Ordinal))
+                    return;
+                currentClientAddress = newIp;
+                restartingCore = true;
+                toStop = child;
+                proxyToUpdate = activeProxyRuntime;
+            }
+            log.Add("检测到服务端公网 IP 已变更为 " + newIp + "，正在自动切换并重连。");
+            RefreshSyncBadge("已同步 " + newIp, true);
+            PersistSyncedAddress(newIp);
+            if (proxyToUpdate != null) proxyToUpdate.UpdateServerAddress(newIp);
+            if (toStop != null) toStop.Stop();
+        }
+
+        private async Task RunServerSync(Profile profile, System.Threading.CancellationToken stop)
+        {
+            string lastPushed = null;
+            while (!stop.IsCancellationRequested)
+            {
+                TimeSpan delay = AddressSyncClient.ServerInterval;
+                try
+                {
+                    string ip = await AddressSyncClient.DetectPublicIpv4Async(stop).ConfigureAwait(false);
+                    if (!String.Equals(ip, lastPushed, StringComparison.Ordinal))
+                    {
+                        await AddressSyncClient.PushEndpointAsync(profile.SyncToken, profile.SyncGistId, profile.Token, ip, stop).ConfigureAwait(false);
+                        lastPushed = ip;
+                        log.Add("动态地址已同步到 Gitee：" + ip + "。");
+                    }
+                    RefreshSyncBadge("已同步 " + ip, true);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception error)
+                {
+                    delay = AddressSyncClient.RetryInterval;
+                    RefreshSyncBadge("同步重试中", false);
+                    log.Add("动态地址上报失败（稍后重试）：" + Redact(error.Message, profile.Token, profile.SyncToken));
+                }
+                try { await Task.Delay(delay, stop).ConfigureAwait(false); }
+                catch (OperationCanceledException) { break; }
+            }
+        }
+
+        private async Task RunClientSync(Profile profile, bool initialFailed, System.Threading.CancellationToken stop)
+        {
+            var lastPull = DateTime.UtcNow;
+            bool lastFailed = initialFailed;
+            while (!stop.IsCancellationRequested)
+            {
+                TimeSpan wait = lastFailed ? AddressSyncClient.RetryInterval : AddressSyncClient.ClientInterval;
+                try
+                {
+                    var signal = clientSyncWake;
+                    bool woken = signal != null && await signal.WaitAsync(wait, stop).ConfigureAwait(false);
+                    if (woken)
+                    {
+                        TimeSpan elapsed = DateTime.UtcNow - lastPull;
+                        if (elapsed < AddressSyncClient.WakeCooldown)
+                            await Task.Delay(AddressSyncClient.WakeCooldown - elapsed, stop).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { break; }
+                catch (ObjectDisposedException) { break; }
+
+                lastPull = DateTime.UtcNow;
+                try
+                {
+                    string ip = await AddressSyncClient.PullEndpointAsync(profile.SyncToken, profile.SyncGistId, profile.Token, stop).ConfigureAwait(false);
+                    lastFailed = false;
+                    string active;
+                    lock (runtimeSync) active = currentClientAddress;
+                    if (!String.Equals(ip, active, StringComparison.Ordinal))
+                        SwitchClientAddress(ip);
+                    else
+                        RefreshSyncBadge("已同步 " + ip, true);
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception error)
+                {
+                    lastFailed = true;
+                    RefreshSyncBadge("同步重试中", false);
+                    log.Add("动态地址拉取失败（稍后重试）：" + Redact(error.Message, profile.Token, profile.SyncToken));
+                }
+            }
+        }
+
+        private static bool LooksLikeDisconnect(string line)
+        {
+            if (String.IsNullOrEmpty(line)) return false;
+            return line.Contains("connect to server error") || line.Contains("try to connect to server") ||
+                line.Contains("reconnect") || line.Contains("connection refused") ||
+                line.Contains("i/o timeout") || line.Contains("EOF");
         }
 
         private async Task RunCore()
         {
-            string configPath = null;
             string activeToken = null;
+            string activeSyncToken = null;
             locked = true;
             sessionStop = new System.Threading.CancellationTokenSource();
+            syncTask = Task.FromResult(0);
             UpdateActions();
             SetStatus("正在校验", Ui.Quiet);
             try
             {
                 var profile = CaptureProfile();
                 activeToken = profile.Token;
-                if (role == Role.Client && profile.ProxyEnabled) StartProxy(profile);
-                configPath = Path.Combine(store.RuntimeDirectory, "frpgui-" + Guid.NewGuid().ToString("N") + ".toml");
-                File.WriteAllText(configPath, ConfigText.Render(role, profile), new UTF8Encoding(false, true));
-                Action<string> coreLog = line => log.Add(Redact(line, profile.Token));
-                log.Add("正在校验配置「" + profile.Name + "」。");
-                int verification;
-                using (var verifier = job.Start(executable, configPath, true, coreLog))
+                activeSyncToken = profile.SyncToken;
+                bool useSync = AddressSyncClient.IsConfigured(profile);
+                bool initialPullFailed = false;
+                if (role == Role.Client && useSync)
                 {
-                    if (await Task.WhenAny(verifier.Completion, Task.Delay(TimeSpan.FromSeconds(15))) != verifier.Completion)
+                    clientSyncWake = new System.Threading.SemaphoreSlim(0, 1);
+                    SetStatus("正在同步地址", Ui.Quiet);
+                    RefreshSyncBadge("正在拉取", false);
+                    try
                     {
-                        verifier.Stop();
-                        await verifier.Completion;
-                        throw new TimeoutException("FRP 校验超时。");
+                        string syncedIp = await AddressSyncClient.PullEndpointAsync(profile.SyncToken, profile.SyncGistId, profile.Token, sessionStop.Token);
+                        if (!String.Equals(profile.Address, syncedIp, StringComparison.Ordinal))
+                        {
+                            profile.Address = syncedIp;
+                            bool previous = loading;
+                            loading = true;
+                            try { address.Text = syncedIp; }
+                            finally { loading = previous; }
+                        }
+                        log.Add("已从 Gitee 获取服务端公网 IP：" + syncedIp + "。");
+                        RefreshSyncBadge("已同步 " + syncedIp, true);
                     }
-                    verification = await verifier.Completion;
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception error)
+                    {
+                        initialPullFailed = true;
+                        RefreshSyncBadge("拉取失败，稍后重试", false);
+                        log.Add("首次拉取动态地址失败（将使用当前地址并持续重试）：" + Redact(error.Message, profile.Token, profile.SyncToken));
+                    }
+                    SetStatus("正在校验", Ui.Quiet);
                 }
-                if (closing) throw new OperationCanceledException();
-                if (verification != 0)
-                    throw new InvalidOperationException("FRP 校验失败，请查看上方的核心输出。");
-                Save(profile);
-
-                using (var started = job.Start(executable, configPath, false, coreLog))
+                lock (runtimeSync)
                 {
-                    child = started;
-                    running = true;
-                    SetStatus("运行中", Color.FromArgb(24, 115, 62));
-                    if (role == Role.Server && profile.ProxyEnabled) StartProxy(profile);
-                    UpdateActions();
-                    int exit = await started.Completion;
-                    child = null;
-                    if (stopping || closing)
+                    currentClientAddress = profile.Address;
+                    restartingCore = false;
+                }
+                if (role == Role.Client && profile.ProxyEnabled) StartProxy(profile);
+                Action<string> coreLog = line =>
+                {
+                    if (role == Role.Client && useSync && LooksLikeDisconnect(line))
+                        SignalClientSyncWake();
+                    log.Add(Redact(line, profile.Token, profile.SyncToken));
+                };
+
+                bool firstRun = true;
+                while (!stopping && !closing && !sessionStop.IsCancellationRequested)
+                {
+                    string runAddress;
+                    lock (runtimeSync)
                     {
-                        log.Add("已停止。");
-                        SetStatus("已停止", Ui.Quiet);
+                        restartingCore = false;
+                        runAddress = currentClientAddress ?? profile.Address;
                     }
-                    else
+                    string iterConfig = Path.Combine(store.RuntimeDirectory, "frpgui-" + Guid.NewGuid().ToString("N") + ".toml");
+                    try
                     {
-                        log.Add("FRP 进程已退出，退出代码 " + ConfigText.Number(exit) + "。");
-                        SetStatus("进程已退出", Color.Firebrick);
+                        File.WriteAllText(iterConfig, ConfigText.Render(role, profile, runAddress), new UTF8Encoding(false, true));
+                        if (firstRun)
+                        {
+                            log.Add("正在校验配置「" + profile.Name + "」。");
+                            int verification;
+                            using (var verifier = job.Start(executable, iterConfig, true, coreLog))
+                            {
+                                if (await Task.WhenAny(verifier.Completion, Task.Delay(TimeSpan.FromSeconds(15))) != verifier.Completion)
+                                {
+                                    verifier.Stop();
+                                    await verifier.Completion;
+                                    throw new TimeoutException("FRP 校验超时。");
+                                }
+                                verification = await verifier.Completion;
+                            }
+                            if (closing) throw new OperationCanceledException();
+                            if (verification != 0)
+                                throw new InvalidOperationException("FRP 校验失败，请查看上方的核心输出。");
+                            Save(profile);
+                            firstRun = false;
+                        }
+
+                        using (var started = job.Start(executable, iterConfig, false, coreLog))
+                        {
+                            bool immediateRestart = false;
+                            lock (runtimeSync)
+                            {
+                                if (stopping || closing)
+                                    started.Stop();
+                                else if (restartingCore || !String.Equals(currentClientAddress, runAddress, StringComparison.Ordinal))
+                                {
+                                    immediateRestart = true;
+                                    started.Stop();
+                                }
+                                else
+                                {
+                                    child = started;
+                                    running = true;
+                                }
+                            }
+                            if (!immediateRestart && !stopping && !closing)
+                            {
+                                SetStatus("运行中", Color.FromArgb(24, 115, 62));
+                                if (role == Role.Server && profile.ProxyEnabled && proxyStop == null) StartProxy(profile);
+                                if (useSync && syncTask.IsCompleted)
+                                {
+                                    syncTask = role == Role.Server
+                                        ? RunServerSync(profile, sessionStop.Token)
+                                        : RunClientSync(profile, initialPullFailed, sessionStop.Token);
+                                }
+                                UpdateActions();
+                            }
+                            int exit = await started.Completion;
+                            bool shouldRestart;
+                            string nextAddress;
+                            lock (runtimeSync)
+                            {
+                                child = null;
+                                shouldRestart = !stopping && !closing &&
+                                    (immediateRestart || restartingCore || !String.Equals(currentClientAddress, runAddress, StringComparison.Ordinal));
+                                nextAddress = currentClientAddress;
+                            }
+                            if (shouldRestart)
+                            {
+                                log.Add("已切换到新服务端地址 " + nextAddress + "，正在重新连接。");
+                                continue;
+                            }
+                            if (stopping || closing)
+                            {
+                                log.Add("已停止。");
+                                SetStatus("已停止", Ui.Quiet);
+                            }
+                            else
+                            {
+                                log.Add("FRP 进程已退出，退出代码 " + ConfigText.Number(exit) + "。");
+                                SetStatus("进程已退出", Color.Firebrick);
+                            }
+                            break;
+                        }
                     }
+                    finally { ProfileStore.TryDelete(iterConfig); }
                 }
             }
             catch (Exception error)
@@ -708,7 +1085,7 @@ namespace FrpGui
                 if (!closing)
                 {
                     SetStatus("启动失败", Color.Firebrick);
-                    log.Add(Redact(error.Message, activeToken));
+                    log.Add(Redact(error.Message, activeToken, activeSyncToken));
                 }
             }
             // A failed/disconnected FRP control process must not take down the client's direct proxy.
@@ -719,12 +1096,20 @@ namespace FrpGui
                 await Task.WhenAny(proxyTask, Task.Delay(-1, sessionStop.Token));
                 if (stopping && !closing) SetStatus("已停止", Ui.Quiet);
             }
+            sessionStop.Cancel();
+            try { await syncTask; } catch (Exception) { }
             await StopProxy();
+            if (clientSyncWake != null) { clientSyncWake.Dispose(); clientSyncWake = null; }
             sessionStop.Dispose();
             sessionStop = null;
-            child = null;
+            lock (runtimeSync)
+            {
+                child = null;
+                currentClientAddress = null;
+                restartingCore = false;
+            }
             running = stopping = locked = false;
-            if (configPath != null) ProfileStore.TryDelete(configPath);
+            RefreshSyncBadge(null, false);
             if (!IsDisposed)
             {
                 RefreshLog();
@@ -732,12 +1117,19 @@ namespace FrpGui
             }
         }
 
-        internal static string Redact(string text, string secret)
+        internal static string Redact(string text, params string[] secrets)
         {
-            if (String.IsNullOrEmpty(secret))
+            if (String.IsNullOrEmpty(text) || secrets == null)
                 return text;
-            string quoted = ConfigText.Quote(secret);
-            return text.Replace(quoted, "\"••••\"").Replace(secret, "••••");
+            string result = text;
+            foreach (var secret in secrets)
+            {
+                if (String.IsNullOrEmpty(secret))
+                    continue;
+                string quoted = ConfigText.Quote(secret);
+                result = result.Replace(quoted, "\"••••\"").Replace(secret, "••••");
+            }
+            return result;
         }
 
         public void BeginShutdown()

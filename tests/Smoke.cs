@@ -16,6 +16,7 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 namespace FrpGui
 {
@@ -34,6 +35,7 @@ namespace FrpGui
             public FakeInternet() { Current = Original; }
             public InternetSettings Read() { return Current; }
             public void Write(InternetSettings value) { Current = value; }
+            public void Clear() { Current = new InternetSettings { Flags = 1, Server = "", Bypass = "", Pac = "" }; }
         }
 
         [STAThread]
@@ -91,6 +93,7 @@ namespace FrpGui
             TestRecovery(root);
             TestWinInetSession();
             TestLogFilter();
+            TestAddressSyncCrypto();
             if (!serverOnly) await TestRouting(root);
 
             ProfileMenu(client, 0, "新建配置", "验收配置");
@@ -220,6 +223,7 @@ namespace FrpGui
                 await Until(() => CanConnect(proxyTcp), "Restart client", client);
 
                 await ProxyChecks(window, client, server, store, root, http.Port, https.Port, proxyTcp);
+                await TestDynamicAddressSync(window, client, server, store, proxyTcp);
 
                 exitControlPort = controlPort;
                 exitProxyPort = proxyTcp;
@@ -252,6 +256,9 @@ namespace FrpGui
                     new ProxyChange { Before = fake.Original, Applied = applied });
             using (var lease = new SystemProxyLease(dir, fake)) lease.Recover();
             Check(fake.Current.Matches(fake.Original) && !File.Exists(Path.Combine(dir, "restore.json")), "Crash recovery");
+            using (var lease = new SystemProxyLease(dir, fake)) lease.Clear();
+            Check(fake.Current.Flags == 1 && String.IsNullOrEmpty(fake.Current.Server) && String.IsNullOrEmpty(fake.Current.Pac),
+                "Clear resets WinINet system proxy");
         }
 
         private static void TestLogFilter()
@@ -265,6 +272,267 @@ namespace FrpGui
             string text = buffer.Read(ref version);
             Check(!text.Contains("frpgui-") && text.Contains("共 2 次") && text.Contains("[web]"), "Filter managed probe logs only");
             Console.WriteLine("LOG FILTER PASSED");
+        }
+
+        private static void TestAddressSyncCrypto()
+        {
+            const string frpToken = "unit-frp-token-123456";
+            string sealedPayload = AddressSyncClient.Seal("114.114.114.114", frpToken);
+            Check(sealedPayload.StartsWith("FGIP1:", StringComparison.Ordinal) && !sealedPayload.Contains("114.114.114.114"),
+                "Sealed endpoint hides plaintext IP");
+            Check(AddressSyncClient.Open(sealedPayload, frpToken) == "114.114.114.114", "Decrypt endpoint roundtrip");
+            bool wrongTokenFailed = false;
+            try { AddressSyncClient.Open(sealedPayload, "wrong-token"); }
+            catch (InvalidDataException) { wrongTokenFailed = true; }
+            Check(wrongTokenFailed, "Wrong FRP token rejected");
+            bool pendingFailed = false;
+            try { AddressSyncClient.Open(AddressSyncClient.PendingMarker, frpToken); }
+            catch (InvalidDataException) { pendingFailed = true; }
+            Check(pendingFailed, "Pending marker rejected");
+            string share = AddressSyncClient.EncodeShareCode("gitee", "abc123456", "secret-sync-tok");
+            string p, g, t;
+            Check(AddressSyncClient.TryDecodeShareCode(share, out p, out g, out t) &&
+                p == "gitee" && g == "abc123456" && t == "secret-sync-tok", "Share code roundtrip");
+            Check(AddressSyncClient.IsPublicIpv4(IPAddress.Parse("114.114.114.114")) &&
+                !AddressSyncClient.IsPublicIpv4(IPAddress.Parse("127.0.0.1")) &&
+                !AddressSyncClient.IsPublicIpv4(IPAddress.Parse("192.168.1.2")) &&
+                !AddressSyncClient.IsPublicIpv4(IPAddress.Parse("100.64.0.1")) &&
+                !AddressSyncClient.IsPublicIpv4(IPAddress.Parse("10.0.0.5")), "Public IPv4 classification");
+            Console.WriteLine("ADDRESS SYNC CRYPTO PASSED");
+        }
+
+        private static async Task TestDynamicAddressSync(MainWindow window, RolePane client, RolePane server,
+            ProfileStore store, int mappingPort)
+        {
+            var tabs = Find<TabControl>(window, "Roles");
+            const string syncSecret = "smoke-gitee-secret-token-999";
+            using (var mock = new MockGiteeServer(syncSecret, "127.0.0.2"))
+            {
+                string prevBase = AddressSyncClient.ApiBaseUrl;
+                string[] prevProbes = AddressSyncClient.IpProbeUrls;
+                bool prevPrivate = AddressSyncClient.AllowPrivateProbeIp;
+                TimeSpan prevServer = AddressSyncClient.ServerInterval;
+                TimeSpan prevClient = AddressSyncClient.ClientInterval;
+                TimeSpan prevRetry = AddressSyncClient.RetryInterval;
+                TimeSpan prevWake = AddressSyncClient.WakeCooldown;
+                AddressSyncClient.ApiBaseUrl = "http://127.0.0.1:" + mock.Port + "/gists";
+                AddressSyncClient.IpProbeUrls = new[] { "http://127.0.0.1:" + mock.Port + "/probe" };
+                AddressSyncClient.AllowPrivateProbeIp = true;
+                AddressSyncClient.ServerInterval = TimeSpan.FromMilliseconds(350);
+                AddressSyncClient.ClientInterval = TimeSpan.FromMilliseconds(350);
+                AddressSyncClient.RetryInterval = TimeSpan.FromMilliseconds(250);
+                AddressSyncClient.WakeCooldown = TimeSpan.FromMilliseconds(150);
+                try
+                {
+                    tabs.SelectedIndex = 0;
+                    if (Find<Button>(client, "ToggleCore").Text == "停止")
+                    {
+                        Click(client, "ToggleCore");
+                        await client.ActiveTask;
+                    }
+                    tabs.SelectedIndex = 1;
+                    if (Find<Button>(server, "ToggleCore").Text == "停止")
+                    {
+                        Click(server, "ToggleCore");
+                        await server.ActiveTask;
+                    }
+                    Fill(server, "Address", "0.0.0.0");
+                    string createdGist = await AddressSyncClient.CreateGistAsync(syncSecret, System.Threading.CancellationToken.None);
+                    Check(AddressSyncClient.ValidGistId(createdGist), "Mock Gitee create gist");
+                    Dialog("动态地址同步", () => Click(server, "DynamicSync"), form =>
+                    {
+                        Find<CheckBox>(form, "SyncEnabled").Checked = true;
+                        Fill(form, "SyncToken", syncSecret);
+                        Fill(form, "SyncGistId", createdGist);
+                    });
+                    Click(server, "ToggleCore");
+                    await Until(() => Logs(server).Contains("动态地址已同步到 Gitee：127.0.0.2"), "Server pushed initial IP", server);
+                    Check(!Logs(server).Contains(syncSecret), "Sync token excluded from server logs");
+
+                    tabs.SelectedIndex = 0;
+                    Fill(client, "Address", "127.0.0.9");
+                    string shareCode = AddressSyncClient.EncodeShareCode("gitee", createdGist, syncSecret);
+                    Clipboard.SetText(shareCode);
+                    Dialog("动态地址同步", () => Click(client, "DynamicSync"), form =>
+                    {
+                        Click(form, "PasteSyncCode");
+                        Check(Find<TextBox>(form, "SyncGistId").Text == createdGist &&
+                            Find<CheckBox>(form, "SyncEnabled").Checked, "Paste sync share code");
+                    });
+                    Click(client, "ToggleCore");
+                    await Until(() => Find<TextBox>(client, "Address").Text == "127.0.0.2" && CanConnect(mappingPort),
+                        "Client pulled initial IP and connected", client);
+                    Check(await Request(mappingPort, null, false) == "tcp-echo", "TCP works via synced IP 127.0.0.2");
+
+                    mock.CurrentIp = "127.0.0.1";
+                    await Until(() => Logs(server).Contains("动态地址已同步到 Gitee：127.0.0.1"), "Server pushed updated IP", server);
+                    await Until(() => Find<TextBox>(client, "Address").Text == "127.0.0.1" &&
+                        Logs(client).Contains("已切换到新服务端地址 127.0.0.1"), "Client switched to new IP seamlessly", client);
+                    await Until(() => CanConnect(mappingPort), "TCP tunnel reconnected on new IP", client);
+                    Check(await Request(mappingPort, null, false) == "tcp-echo", "TCP works after seamless IP switch");
+                    Check(store.Get(Role.Client).Selected.Address == "127.0.0.1", "Synced IP persisted to client profile");
+                    Check(!Logs(client).Contains(syncSecret), "Sync token excluded from client logs");
+                    Console.WriteLine("DYNAMIC ADDRESS SYNC AND SEAMLESS RECONNECT PASSED");
+                }
+                finally
+                {
+                    AddressSyncClient.ApiBaseUrl = prevBase;
+                    AddressSyncClient.IpProbeUrls = prevProbes;
+                    AddressSyncClient.AllowPrivateProbeIp = prevPrivate;
+                    AddressSyncClient.ServerInterval = prevServer;
+                    AddressSyncClient.ClientInterval = prevClient;
+                    AddressSyncClient.RetryInterval = prevRetry;
+                    AddressSyncClient.WakeCooldown = prevWake;
+                }
+            }
+        }
+
+        private sealed class MockGiteeServer : IDisposable
+        {
+            private readonly TcpListener listener = new TcpListener(IPAddress.Loopback, 0);
+            private readonly string expectedToken;
+            private readonly Dictionary<string, string> gists = new Dictionary<string, string>();
+            private readonly object gate = new object();
+            public volatile string CurrentIp;
+            public int Port { get { return ((IPEndPoint)listener.LocalEndpoint).Port; } }
+
+            public MockGiteeServer(string expectedToken, string initialIp)
+            {
+                this.expectedToken = expectedToken;
+                CurrentIp = initialIp;
+                listener.Start();
+                Task.Run(async () =>
+                {
+                    try
+                    {
+                        while (true)
+                            using (var socket = await listener.AcceptTcpClientAsync())
+                            using (var stream = socket.GetStream())
+                                await Handle(stream);
+                    }
+                    catch (ObjectDisposedException) { }
+                    catch (SocketException) { }
+                });
+            }
+
+            private async Task Handle(NetworkStream stream)
+            {
+                var buffer = new byte[16384];
+                int read = 0;
+                int headerEnd = -1;
+                while (read < buffer.Length)
+                {
+                    int n = await stream.ReadAsync(buffer, read, buffer.Length - read);
+                    if (n <= 0) break;
+                    read += n;
+                    string head = Encoding.ASCII.GetString(buffer, 0, read);
+                    headerEnd = head.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (headerEnd >= 0) break;
+                }
+                if (headerEnd < 0) return;
+                string headerText = Encoding.ASCII.GetString(buffer, 0, headerEnd);
+                string[] lines = headerText.Split(new[] { "\r\n" }, StringSplitOptions.None);
+                string[] requestLine = lines[0].Split(' ');
+                string method = requestLine[0];
+                string path = requestLine[1];
+                int contentLength = 0;
+                string auth = "";
+                for (int i = 1; i < lines.Length; i++)
+                {
+                    int sep = lines[i].IndexOf(':');
+                    if (sep <= 0) continue;
+                    string name = lines[i].Substring(0, sep).Trim();
+                    string val = lines[i].Substring(sep + 1).Trim();
+                    if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) Int32.TryParse(val, out contentLength);
+                    if (name.Equals("Authorization", StringComparison.OrdinalIgnoreCase)) auth = val;
+                }
+                int bodyStart = headerEnd + 4;
+                var bodyBytes = new MemoryStream();
+                if (read > bodyStart) bodyBytes.Write(buffer, bodyStart, read - bodyStart);
+                while (bodyBytes.Length < contentLength)
+                {
+                    int n = await stream.ReadAsync(buffer, 0, Math.Min(buffer.Length, contentLength - (int)bodyBytes.Length));
+                    if (n <= 0) break;
+                    bodyBytes.Write(buffer, 0, n);
+                }
+                string body = Encoding.UTF8.GetString(bodyBytes.ToArray());
+
+                int status = 200;
+                string responseBody;
+                if (method == "GET" && path == "/probe")
+                {
+                    responseBody = CurrentIp;
+                }
+                else if (auth != "Bearer " + expectedToken)
+                {
+                    status = 401;
+                    responseBody = "{\"message\":\"unauthorized\"}";
+                }
+                else if (method == "POST" && path == "/gists")
+                {
+                    string id = "mockgist" + Guid.NewGuid().ToString("N").Substring(0, 8);
+                    var json = new JavaScriptSerializer();
+                    string content = ExtractContent(json, body) ?? "pending";
+                    lock (gate) gists[id] = content;
+                    responseBody = json.Serialize(new Dictionary<string, object>
+                    {
+                        { "id", id },
+                        { "public", false },
+                        { "files", new Dictionary<string, object> { { AddressSyncClient.PayloadFileName, new Dictionary<string, string> { { "content", content } } } } }
+                    });
+                }
+                else if (path.StartsWith("/gists/", StringComparison.Ordinal))
+                {
+                    string id = path.Substring("/gists/".Length);
+                    var json = new JavaScriptSerializer();
+                    lock (gate)
+                    {
+                        if (!gists.ContainsKey(id))
+                        {
+                            status = 404;
+                            responseBody = "{\"message\":\"not found\"}";
+                        }
+                        else
+                        {
+                            if (method == "PATCH")
+                            {
+                                string content = ExtractContent(json, body);
+                                if (content != null) gists[id] = content;
+                            }
+                            responseBody = json.Serialize(new Dictionary<string, object>
+                            {
+                                { "id", id },
+                                { "files", new Dictionary<string, object> { { AddressSyncClient.PayloadFileName, new Dictionary<string, string> { { "content", gists[id] } } } } }
+                            });
+                        }
+                    }
+                }
+                else
+                {
+                    status = 404;
+                    responseBody = "not found";
+                }
+
+                byte[] payload = Encoding.UTF8.GetBytes(responseBody);
+                string statusText = status == 200 ? "OK" : status == 401 ? "Unauthorized" : "Not Found";
+                string headers = "HTTP/1.1 " + status + " " + statusText + "\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: " +
+                    payload.Length + "\r\nConnection: close\r\n\r\n";
+                byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
+                await stream.WriteAsync(headerBytes, 0, headerBytes.Length);
+                await stream.WriteAsync(payload, 0, payload.Length);
+            }
+
+            private static string ExtractContent(JavaScriptSerializer json, string body)
+            {
+                var map = json.Deserialize<Dictionary<string, object>>(body);
+                if (map == null || !map.ContainsKey("files")) return null;
+                var files = map["files"] as Dictionary<string, object>;
+                if (files == null || !files.ContainsKey(AddressSyncClient.PayloadFileName)) return null;
+                var entry = files[AddressSyncClient.PayloadFileName] as Dictionary<string, object>;
+                return entry != null && entry.ContainsKey("content") ? Convert.ToString(entry["content"]) : null;
+            }
+
+            public void Dispose() { listener.Stop(); }
         }
 
         private static async Task TestRouting(string root)
@@ -345,7 +613,8 @@ namespace FrpGui
             // Microsoft documents INTERNET_OPTION_PER_CONNECTION_OPTION on an
             // InternetOpen handle as process-scoped. Never pass NULL on write.
             var native = new WinInetSettings();
-            var original = native.Read();
+            var fullOriginal = native.Read();
+            var original = WinInetSettings.Transfer(IntPtr.Zero, null);
             IntPtr handle = InternetOpenW("FrpGUI isolated test", 1, null, null, 0);
             Check(handle != IntPtr.Zero, "Open private WinINet session");
             try
@@ -357,7 +626,22 @@ namespace FrpGui
                 Check(WinInetSettings.Transfer(handle, null).Matches(original), "WinINet connection options restored");
             }
             finally { InternetCloseHandle(handle); }
-            Check(native.Read().Matches(original), "User proxy preserved by isolated session");
+            string testEnvKey = @"Software\FrpGUI-Smoke-" + Guid.NewGuid().ToString("N");
+            try
+            {
+                using (var key = Registry.CurrentUser.CreateSubKey(testEnvKey))
+                {
+                    key.SetValue("HTTP_PROXY", "http://127.0.0.1:17890", RegistryValueKind.String);
+                    key.SetValue("ALL_PROXY", "socks5://127.0.0.1:1080", RegistryValueKind.String);
+                }
+                Check(WinInetSettings.ClearEnvironment(testEnvKey), "ClearEnvironment removes stale proxy vars");
+                Check(!WinInetSettings.ClearEnvironment(testEnvKey), "ClearEnvironment is a no-op when clean");
+                using (var key = Registry.CurrentUser.OpenSubKey(testEnvKey, false))
+                    Check(key.GetValue("HTTP_PROXY") == null && key.GetValue("ALL_PROXY") == null,
+                        "Stale proxy env vars deleted");
+            }
+            finally { Registry.CurrentUser.DeleteSubKeyTree(testEnvKey, false); }
+            Check(native.Read().Matches(fullOriginal), "User proxy preserved by isolated session");
             Console.WriteLine("NATIVE WININET SESSION CHECK PASSED");
         }
 
@@ -403,6 +687,12 @@ namespace FrpGui
             Dialog("代理设置", () => Click(server, "ProxySettings"), form => Fill(form, "PairingCode", code));
             Click(server, "ToggleCore");
             await Until(() => ServerInternet.Current.Server == "127.0.0.1:" + visitor, "Paired visitor", server);
+            Click(server, "ClearSystemProxy");
+            await Until(() => !enableServer.Checked && ServerInternet.Current.Flags == 1 && String.IsNullOrEmpty(ServerInternet.Current.Server) &&
+                Find<Button>(server, "ClearSystemProxy").Enabled, "Clear system proxy button", server);
+            ServerInternet.Current = ServerInternet.Original;
+            enableServer.Checked = true;
+            await Until(() => ServerInternet.Current.Server == "127.0.0.1:" + visitor, "Re-enable after clear", server);
             Dialog("代理设置", () => Click(server, "ProxySettings"), form =>
                 Find<TextBox>(form, "DirectRules").AppendText(Environment.NewLine + "live-edit.example"));
             await Until(() => (ServerInternet.Current.Bypass ?? "").Split(';').Contains("*.live-edit.example"), "Apply whitelist while running", server);

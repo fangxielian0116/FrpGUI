@@ -20,13 +20,13 @@ namespace FrpGui
             return code != null && Regex.IsMatch(code, @"\AFG1-[A-Za-z0-9_-]{32}\z");
         }
 
-        public static string Tunnel(Role role, Profile profile, int endpointPort)
+        public static string Tunnel(Role role, Profile profile, int endpointPort, string addressOverride = null)
         {
             if (!ValidCode(profile.PairingCode)) throw new InvalidDataException("请粘贴客户端生成的完整配对码。");
             string name;
             using (var hash = SHA256.Create())
                 name = "frpgui-" + BitConverter.ToString(hash.ComputeHash(Encoding.ASCII.GetBytes(profile.PairingCode)), 0, 12).Replace("-", "");
-            var address = profile.Address;
+            var address = role == Role.Client && !String.IsNullOrWhiteSpace(addressOverride) ? addressOverride : profile.Address;
             if (role == Role.Server && address == "0.0.0.0") address = "127.0.0.1";
             if (role == Role.Server && address == "::") address = "::1";
             var text = new StringBuilder();
@@ -35,7 +35,12 @@ namespace FrpGui
             text.AppendLine("auth.token = " + ConfigText.Quote(profile.Token));
             text.AppendLine("transport.tcpMux = false");
             bool visitor = role == Role.Server;
-            if (!visitor) text.AppendLine("transport.poolCount = 8");
+            if (!visitor)
+            {
+                text.AppendLine("transport.poolCount = 8");
+                text.AppendLine("transport.heartbeatInterval = 15");
+                text.AppendLine("transport.heartbeatTimeout = 45");
+            }
             text.AppendLine("loginFailExit = false");
             text.AppendLine("log.disablePrintColor = true");
             text.AppendLine(visitor ? "[[visitors]]" : "[[proxies]]");
@@ -64,14 +69,32 @@ namespace FrpGui
         private readonly string root, runtime;
         private readonly Action<string, bool> status;
         private readonly Action<string> log;
+        private readonly Action onDisconnectHint;
         private readonly SystemProxyLease lease;
+        private readonly SemaphoreSlim wake = new SemaphoreSlim(0, 1);
         private volatile bool shared;
+        private volatile string serverAddress;
+        private volatile bool publisherReconnectPending;
 
         public ProxyRuntime(Role role, Profile profile, ProcessJob job, string root, string runtime,
-            SystemProxyLease lease, Action<string, bool> status, Action<string> log)
+            SystemProxyLease lease, Action<string, bool> status, Action<string> log,
+            string initialAddress = null, Action onDisconnectHint = null)
         {
             this.role = role; this.profile = profile; this.job = job; this.root = root; this.runtime = runtime;
             this.lease = lease; this.status = status; this.log = log;
+            this.serverAddress = String.IsNullOrWhiteSpace(initialAddress) ? profile.Address : initialAddress;
+            this.onDisconnectHint = onDisconnectHint;
+        }
+
+        public void UpdateServerAddress(string address)
+        {
+            if (role != Role.Client || String.IsNullOrWhiteSpace(address)) return;
+            if (String.Equals(serverAddress, address, StringComparison.Ordinal)) return;
+            serverAddress = address;
+            publisherReconnectPending = true;
+            try { wake.Release(); }
+            catch (SemaphoreFullException) { }
+            catch (ObjectDisposedException) { }
         }
 
         private sealed class Core : IDisposable
@@ -101,13 +124,17 @@ namespace FrpGui
 
         private Core StartTunnel(int port)
         {
-            return new Core(job, Path.Combine(root, "frp", "frpc.exe"), runtime, ".toml", ProxyConfig.Tunnel(role, profile, port), line =>
+            string activeAddress = serverAddress;
+            return new Core(job, Path.Combine(root, "frp", "frpc.exe"), runtime, ".toml", ProxyConfig.Tunnel(role, profile, port, activeAddress), line =>
             {
                 if (line.Contains("start proxy success")) shared = true;
                 if (line.Contains("reconnect") || line.Contains("connect to server error") || line.Contains("try to connect to server"))
+                {
                     shared = false;
+                    if (onDisconnectHint != null) onDisconnectHint();
+                }
                 // The user-visible name is derived from the key; never log the key or the FRP token.
-                log(RolePane.Redact(RolePane.Redact(line, profile.Token), profile.PairingCode));
+                log(RolePane.Redact(line, profile.Token, profile.PairingCode, profile.SyncToken));
             });
         }
 
@@ -148,6 +175,18 @@ namespace FrpGui
                     stop.ThrowIfCancellationRequested();
                     if (ready)
                     {
+                        if (client && publisherReconnectPending)
+                        {
+                            publisherReconnectPending = false;
+                            shared = false;
+                            shareFailure = null;
+                            if (publisher != null)
+                            {
+                                try { publisher.Dispose(); }
+                                catch (Exception error) { log("重启代理隧道失败：" + error.Message); }
+                                publisher = null;
+                            }
+                        }
                         if (client && publisher == null && shareFailure == null)
                         {
                             try { publisher = StartTunnel(port); }
@@ -171,13 +210,14 @@ namespace FrpGui
                         lease.Suspend();
                         status(client ? "正在启动本地代理" : "等待客户端 · 请确认客户端已启动且配对码一致", false);
                     }
-                    await Task.WhenAny(listener.Child.Completion, Task.Delay(ready ? 4000 : 1500, stop));
+                    await Task.WhenAny(listener.Child.Completion, wake.WaitAsync(ready ? 4000 : 1500, stop));
                 }
             }
             catch (OperationCanceledException) { }
             catch (Exception error) { failure = error.Message; log(failure); }
             finally
             {
+                wake.Dispose();
                 try { lease.Dispose(); }
                 catch (Exception error) { failure = "系统代理恢复失败：" + error.Message; log(failure); }
                 foreach (var core in new[] { publisher, listener, visitor })
