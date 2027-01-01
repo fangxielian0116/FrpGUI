@@ -95,10 +95,12 @@ namespace FrpGui
             var rules = new List<object> {
                 new { type = "field", domain = directDomains, outboundTag = "direct" },
                 new { type = "field", domain = new[] {
-                    "geosite:google", "geosite:openai", "geosite:anthropic",
-                    "domain:openai.com", "domain:chatgpt.com", "domain:oaistatic.com", "domain:oaiusercontent.com", "domain:sora.com"
+                    "geosite:google", "geosite:openai", "geosite:anthropic", "geosite:xai",
+                    "domain:openai.com", "domain:chatgpt.com", "domain:oaistatic.com", "domain:oaiusercontent.com", "domain:sora.com",
+                    "domain:grok.com", "domain:x.ai", "domain:x.com"
                 }, outboundTag = "tunnel" },
                 new { type = "field", domain = new[] { "geosite:private", "geosite:cn", "domain:cn", "domain:local", "regexp:^[^.]+$" }, outboundTag = "direct" },
+                new { type = "field", domain = new[] { "geosite:geolocation-!cn" }, outboundTag = "tunnel" },
                 new { type = "field", ip = ips.Concat(new[] { "geoip:private", "geoip:cn" }).ToArray(), outboundTag = "direct" }
             };
             return new JavaScriptSerializer().Serialize(new {

@@ -404,7 +404,8 @@ namespace FrpGui
                 Token = syncToken,
                 GistId = syncGistId
             };
-            var edited = AddressSyncDialog.Edit(FindForm(), role, current, token.Text, locked || closing);
+            int? clientProxyPort = role == Role.Client && proxy.Switch.Checked && running ? (int?)proxy.Port : null;
+            var edited = AddressSyncDialog.Edit(FindForm(), role, current, token.Text, locked || closing, clientProxyPort);
             if (edited == null || locked || closing)
                 return;
             syncEnabled = edited.Enabled;
@@ -901,7 +902,8 @@ namespace FrpGui
                 lastPull = DateTime.UtcNow;
                 try
                 {
-                    string ip = await AddressSyncClient.PullEndpointAsync(profile.SyncToken, profile.SyncGistId, profile.Token, stop).ConfigureAwait(false);
+                    int? fallbackPort = profile.ProxyEnabled ? (int?)profile.LocalProxyPort : null;
+                    string ip = await AddressSyncClient.PullEndpointAsync(profile.SyncToken, profile.SyncGistId, profile.Token, stop, fallbackPort).ConfigureAwait(false);
                     lastFailed = false;
                     string active;
                     lock (runtimeSync) active = currentClientAddress;
@@ -942,6 +944,12 @@ namespace FrpGui
                 var profile = CaptureProfile();
                 activeToken = profile.Token;
                 activeSyncToken = profile.SyncToken;
+                lock (runtimeSync)
+                {
+                    currentClientAddress = profile.Address;
+                    restartingCore = false;
+                }
+                if (role == Role.Client && profile.ProxyEnabled) StartProxy(profile);
                 bool useSync = AddressSyncClient.IsConfigured(profile);
                 bool initialPullFailed = false;
                 if (role == Role.Client && useSync)
@@ -951,10 +959,18 @@ namespace FrpGui
                     RefreshSyncBadge("正在拉取", false);
                     try
                     {
-                        string syncedIp = await AddressSyncClient.PullEndpointAsync(profile.SyncToken, profile.SyncGistId, profile.Token, sessionStop.Token);
+                        int? fallbackPort = profile.ProxyEnabled ? (int?)profile.LocalProxyPort : null;
+                        string syncedIp = await AddressSyncClient.PullEndpointAsync(profile.SyncToken, profile.SyncGistId, profile.Token, sessionStop.Token, fallbackPort);
                         if (!String.Equals(profile.Address, syncedIp, StringComparison.Ordinal))
                         {
                             profile.Address = syncedIp;
+                            ProxyRuntime proxyToUpdate;
+                            lock (runtimeSync)
+                            {
+                                currentClientAddress = syncedIp;
+                                proxyToUpdate = activeProxyRuntime;
+                            }
+                            if (proxyToUpdate != null) proxyToUpdate.UpdateServerAddress(syncedIp);
                             bool previous = loading;
                             loading = true;
                             try { address.Text = syncedIp; }
@@ -972,12 +988,6 @@ namespace FrpGui
                     }
                     SetStatus("正在校验", Ui.Quiet);
                 }
-                lock (runtimeSync)
-                {
-                    currentClientAddress = profile.Address;
-                    restartingCore = false;
-                }
-                if (role == Role.Client && profile.ProxyEnabled) StartProxy(profile);
                 Action<string> coreLog = line =>
                 {
                     if (role == Role.Client && useSync && LooksLikeDisconnect(line))

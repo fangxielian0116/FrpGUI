@@ -55,9 +55,13 @@ namespace FrpGui
 
         public static string Direct(int port)
         {
-            return "{\"log\":{\"access\":\"none\",\"loglevel\":\"warning\"},\"inbounds\":[{\"listen\":\"127.0.0.1\",\"port\":" +
+            return "{\"log\":{\"access\":\"none\",\"loglevel\":\"warning\"}," +
+                "\"dns\":{\"servers\":[\"https+local://1.1.1.1/dns-query\",\"https+local://8.8.8.8/dns-query\"," +
+                "{\"address\":\"localhost\",\"domains\":[\"domain:local\",\"domain:lan\",\"domain:home.arpa\",\"regexp:^[^.]+$\"],\"skipFallback\":true},\"localhost\"]," +
+                "\"queryStrategy\":\"UseIPv4\"}," +
+                "\"inbounds\":[{\"listen\":\"127.0.0.1\",\"port\":" +
                 ConfigText.Number(port) + ",\"protocol\":\"socks\",\"settings\":{\"auth\":\"noauth\",\"udp\":false}}]," +
-                "\"outbounds\":[{\"protocol\":\"freedom\",\"settings\":{}}]}";
+                "\"outbounds\":[{\"protocol\":\"freedom\",\"settings\":{},\"streamSettings\":{\"sockopt\":{\"domainStrategy\":\"UseIPv4\"}}}]}";
         }
     }
 

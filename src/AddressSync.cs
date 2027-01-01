@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
 using System.IO;
@@ -46,7 +47,12 @@ namespace FrpGui
 
         static AddressSyncClient()
         {
-            try { ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12; }
+            try
+            {
+                // Preserve SystemDefault (TLS 1.3 + 1.2) on .NET 4.8; only ensure TLS 1.2 when explicitly overridden.
+                if (ServicePointManager.SecurityProtocol != SecurityProtocolType.SystemDefault)
+                    ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            }
             catch (NotSupportedException) { }
         }
 
@@ -322,14 +328,14 @@ namespace FrpGui
                 new JavaScriptSerializer().Serialize(body), 12000, stop).ConfigureAwait(false);
         }
 
-        public static async Task<string> PullEndpointAsync(string syncToken, string gistId, string frpToken, CancellationToken stop)
+        public static async Task<string> PullEndpointAsync(string syncToken, string gistId, string frpToken, CancellationToken stop, int? clientProxyPort = null)
         {
             if (String.IsNullOrWhiteSpace(syncToken))
                 throw new InvalidDataException("请先填写 Gitee 私人令牌。");
             if (!ValidGistId(gistId))
                 throw new InvalidDataException("请填写有效的 Gitee 代码片段 ID。");
             string url = ApiBaseUrl.TrimEnd('/') + "/" + Uri.EscapeDataString(gistId.Trim());
-            string response = await SendDirectAsync("GET", url, syncToken.Trim(), null, 12000, stop).ConfigureAwait(false);
+            string response = await SendGetWithFallbackAsync(url, syncToken.Trim(), 12000, stop, clientProxyPort).ConfigureAwait(false);
             var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(response);
             var files = parsed != null && parsed.ContainsKey("files") ? parsed["files"] as Dictionary<string, object> : null;
             if (files == null || files.Count == 0)
@@ -349,61 +355,166 @@ namespace FrpGui
             return Open(content, frpToken);
         }
 
-        private static Task<string> SendDirectAsync(string method, string url, string bearerToken, string jsonBody, int timeoutMs, CancellationToken stop)
+        private static async Task<string> SendGetWithFallbackAsync(string url, string bearerToken, int timeoutMs, CancellationToken stop, int? clientProxyPort)
+        {
+            Exception firstError;
+            try
+            {
+                return await SendDirectAsync("GET", url, bearerToken, null, timeoutMs, stop, null).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (IOException error)
+            {
+                // Do not mask real API auth/404/rate-limit errors with transport fallbacks.
+                if (error.Message.Contains("HTTP 401") || error.Message.Contains("HTTP 403") ||
+                    error.Message.Contains("HTTP 404") || error.Message.Contains("HTTP 429"))
+                    throw;
+                firstError = error;
+            }
+
+            if (clientProxyPort.HasValue && clientProxyPort.Value > 0 && clientProxyPort.Value <= 65535)
+            {
+                try
+                {
+                    return await SendDirectAsync("GET", url, bearerToken, null, timeoutMs, stop, clientProxyPort.Value).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch (Exception) { }
+            }
+
+            if (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            {
+                string curlResult = await TryCurlGetAsync(url, bearerToken, timeoutMs, stop, clientProxyPort).ConfigureAwait(false);
+                if (curlResult != null)
+                    return curlResult;
+            }
+            throw firstError;
+        }
+
+        private static Task<string> TryCurlGetAsync(string url, string bearerToken, int timeoutMs, CancellationToken stop, int? clientProxyPort)
+        {
+            string curlPath = Path.Combine(Environment.SystemDirectory, "curl.exe");
+            if (!File.Exists(curlPath))
+                return Task.FromResult<string>(null);
+            return Task.Run(() =>
+            {
+                string[] proxyArgs = clientProxyPort.HasValue
+                    ? new[] { "--proxy http://127.0.0.1:" + ConfigText.Number(clientProxyPort.Value), "--noproxy \"*\"" }
+                    : new[] { "--noproxy \"*\"" };
+                foreach (string proxyArg in proxyArgs)
+                {
+                    stop.ThrowIfCancellationRequested();
+                    var psi = new ProcessStartInfo(curlPath, "--disable --silent --show-error --fail --max-time " +
+                        ConfigText.Number(Math.Max(5, timeoutMs / 1000)) + " " + proxyArg + " -K -")
+                    {
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        RedirectStandardInput = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8
+                    };
+                    foreach (var name in new[] { "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY" })
+                        psi.EnvironmentVariables.Remove(name);
+                    try
+                    {
+                        using (var process = Process.Start(psi))
+                        using (stop.Register(() => { try { if (!process.HasExited) process.Kill(); } catch (Exception) { } }))
+                        {
+                            // Pass URL and Authorization header via stdin so tokens never appear in command-line arguments.
+                            var stdin = new StringBuilder();
+                            stdin.AppendLine("url = \"" + url.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"");
+                            stdin.AppendLine("user-agent = \"FrpGUI/0.2\"");
+                            stdin.AppendLine("header = \"Accept: application/json\"");
+                            if (!String.IsNullOrEmpty(bearerToken))
+                                stdin.AppendLine("header = \"Authorization: Bearer " + bearerToken.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"");
+                            process.StandardInput.Write(stdin.ToString());
+                            process.StandardInput.Close();
+                            string output = process.StandardOutput.ReadToEnd();
+                            process.StandardError.ReadToEnd();
+                            process.WaitForExit();
+                            if (process.ExitCode == 0 && !String.IsNullOrWhiteSpace(output))
+                                return output;
+                        }
+                    }
+                    catch (Exception) { }
+                }
+                return (string)null;
+            }, stop);
+        }
+
+        private static Task<string> SendDirectAsync(string method, string url, string bearerToken, string jsonBody, int timeoutMs, CancellationToken stop, int? localProxyPort = null)
         {
             return Task.Run(() =>
             {
-                stop.ThrowIfCancellationRequested();
-                var request = (HttpWebRequest)WebRequest.Create(url);
-                request.Method = method;
-                // Always bypass Windows system proxy so the server probes its own WAN IP
-                // and reaches Gitee directly even when the proxy tunnel is down.
-                request.Proxy = null;
-                request.Timeout = timeoutMs;
-                request.ReadWriteTimeout = timeoutMs;
-                request.UserAgent = "FrpGUI/0.2";
-                request.Accept = "application/json, text/plain, */*";
-                if (!String.IsNullOrEmpty(bearerToken))
-                    request.Headers[HttpRequestHeader.Authorization] = "Bearer " + bearerToken;
-                using (stop.Register(request.Abort))
+                for (int attempt = 0; ; attempt++)
                 {
-                    try
+                    stop.ThrowIfCancellationRequested();
+                    var request = (HttpWebRequest)WebRequest.Create(url);
+                    request.Method = method;
+                    // Bypass Windows system proxy by default; client pull may explicitly fall back to its own local Xray exit.
+                    request.Proxy = localProxyPort.HasValue ? (IWebProxy)new WebProxy("http://127.0.0.1:" + ConfigText.Number(localProxyPort.Value)) : null;
+                    // Avoid reusing stale cross-network keep-alive sockets across long poll intervals.
+                    request.KeepAlive = false;
+                    request.Timeout = timeoutMs;
+                    request.ReadWriteTimeout = timeoutMs;
+                    request.UserAgent = "FrpGUI/0.2";
+                    request.Accept = "application/json, text/plain, */*";
+                    if (!String.IsNullOrEmpty(bearerToken))
+                        request.Headers[HttpRequestHeader.Authorization] = "Bearer " + bearerToken;
+                    using (stop.Register(request.Abort))
                     {
-                        if (jsonBody != null)
+                        try
                         {
-                            byte[] bytes = Encoding.UTF8.GetBytes(jsonBody);
-                            request.ContentType = "application/json; charset=utf-8";
-                            request.ContentLength = bytes.Length;
-                            using (var stream = request.GetRequestStream())
-                                stream.Write(bytes, 0, bytes.Length);
+                            if (jsonBody != null)
+                            {
+                                byte[] bytes = Encoding.UTF8.GetBytes(jsonBody);
+                                request.ContentType = "application/json; charset=utf-8";
+                                request.ContentLength = bytes.Length;
+                                using (var stream = request.GetRequestStream())
+                                    stream.Write(bytes, 0, bytes.Length);
+                            }
+                            using (var response = (HttpWebResponse)request.GetResponse())
+                            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                                return reader.ReadToEnd();
                         }
-                        using (var response = (HttpWebResponse)request.GetResponse())
-                        using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
-                            return reader.ReadToEnd();
-                    }
-                    catch (WebException error)
-                    {
-                        if (stop.IsCancellationRequested)
-                            throw new OperationCanceledException(stop);
-                        var http = error.Response as HttpWebResponse;
-                        if (http != null)
+                        catch (WebException error)
                         {
-                            int code = (int)http.StatusCode;
-                            if (code == 401 || code == 403)
-                                throw new IOException("Gitee 认证失败（HTTP " + code + "），请检查私人令牌是否有效且已勾选 gists 权限。", error);
-                            if (code == 404)
-                                throw new IOException("未找到对应的 Gitee 代码片段（HTTP 404），请检查代码片段 ID。", error);
-                            if (code == 429)
-                                throw new IOException("Gitee 接口请求过于频繁（HTTP 429），稍后将自动重试。", error);
-                            throw new IOException("Gitee 接口返回 HTTP " + code + "。", error);
+                            if (stop.IsCancellationRequested)
+                                throw new OperationCanceledException(stop);
+                            var http = error.Response as HttpWebResponse;
+                            if (http != null)
+                            {
+                                int code = (int)http.StatusCode;
+                                if (code == 401 || code == 403)
+                                    throw new IOException("Gitee 认证失败（HTTP " + code + "），请检查私人令牌是否有效且已勾选 gists 权限。", error);
+                                if (code == 404)
+                                    throw new IOException("未找到对应的 Gitee 代码片段（HTTP 404），请检查代码片段 ID。", error);
+                                if (code == 429)
+                                    throw new IOException("Gitee 接口请求过于频繁（HTTP 429），稍后将自动重试。", error);
+                                throw new IOException("Gitee 接口返回 HTTP " + code + "。", error);
+                            }
+                            if (attempt == 0 && (error.Status == WebExceptionStatus.SendFailure ||
+                                error.Status == WebExceptionStatus.ReceiveFailure ||
+                                error.Status == WebExceptionStatus.KeepAliveFailure ||
+                                error.Status == WebExceptionStatus.ConnectionClosed ||
+                                error.Status == WebExceptionStatus.SecureChannelFailure))
+                            {
+                                stop.WaitHandle.WaitOne(800);
+                                continue;
+                            }
+                            string detail = error.InnerException != null && !String.IsNullOrEmpty(error.InnerException.Message)
+                                ? error.Message + "（" + error.InnerException.Message + "）"
+                                : error.Message;
+                            throw new IOException("网络请求失败：" + detail, error);
                         }
-                        throw new IOException("网络请求失败：" + error.Message, error);
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                        if (stop.IsCancellationRequested)
-                            throw new OperationCanceledException(stop);
-                        throw;
+                        catch (ObjectDisposedException)
+                        {
+                            if (stop.IsCancellationRequested)
+                                throw new OperationCanceledException(stop);
+                            throw;
+                        }
                     }
                 }
             }, stop);
@@ -420,7 +531,7 @@ namespace FrpGui
             public string GistId;
         }
 
-        public static Result Edit(Form owner, Role role, Result current, string frpToken, bool readOnly)
+        public static Result Edit(Form owner, Role role, Result current, string frpToken, bool readOnly, int? clientProxyPort = null)
         {
             bool isServer = role == Role.Server;
             using (var dialog = Controls.Dialog(owner, "动态地址同步"))
@@ -604,7 +715,7 @@ namespace FrpGui
                         }
                         else
                         {
-                            string ip = await AddressSyncClient.PullEndpointAsync(syncToken.Text, gistId.Text, frpToken, CancellationToken.None);
+                            string ip = await AddressSyncClient.PullEndpointAsync(syncToken.Text, gistId.Text, frpToken, CancellationToken.None, clientProxyPort);
                             feedback.ForeColor = Color.DarkGreen;
                             feedback.Text = "拉取成功，服务端当前公网 IP：" + ip;
                         }

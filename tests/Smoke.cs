@@ -554,8 +554,15 @@ namespace FrpGui
             {
                 // Replace only the final destination of each freedom outbound with a
                 // distinct loopback origin. The real routing rules and SOCKS hop stay in use.
+                string directConfig = ProxyConfig.Direct(exit);
+                int dohIndex = directConfig.IndexOf("https+local://1.1.1.1/dns-query", StringComparison.Ordinal);
+                int localIndex = directConfig.IndexOf("\"address\":\"localhost\"", StringComparison.Ordinal);
+                Check(dohIndex > 0 && localIndex > dohIndex &&
+                    directConfig.Contains("https+local://8.8.8.8/dns-query") &&
+                    directConfig.Contains("\"skipFallback\":true") &&
+                    directConfig.Contains("\"domainStrategy\":\"UseIPv4\""), "Client direct proxy prioritizes DoH IPv4 DNS ahead of localhost");
                 string routerConfig = routing.Router(entry, exit);
-                string[] configs = { ProxyConfig.Direct(exit), routerConfig };
+                string[] configs = { directConfig, routerConfig };
                 int[] origins = { remote.Port, direct.Port };
                 var children = new List<ChildProcess>();
                 var coreLog = new StringBuilder();
@@ -566,7 +573,11 @@ namespace FrpGui
                         var config = json.Deserialize<Dictionary<string, object>>(configs[i]);
                         var outbounds = ((System.Collections.IEnumerable)config["outbounds"]).Cast<Dictionary<string, object>>();
                         outbounds.Single(o => (string)o["protocol"] == "freedom")["settings"] = new { redirect = "127.0.0.1:" + origins[i] };
-                        config["dns"] = new { hosts = new Dictionary<string, string> { { "resolved.example.test", "223.5.5.5" } } };
+                        config["dns"] = new { hosts = new Dictionary<string, string> {
+                            { "resolved.example.test", "223.5.5.5" },
+                            { "x.ai", "223.5.5.5" },
+                            { "grok.com", "223.5.5.5" }
+                        } };
                         string path = Path.Combine(root, "test-route-" + i + ".json");
                         File.WriteAllText(path, json.Serialize(config));
                         children.Add(job.Start(Path.Combine(root, "xray", "xray.exe"), path, false,
@@ -577,7 +588,7 @@ namespace FrpGui
                         "www.my-media.test", "team.example", "8.8.4.4", "storeedge.microsoft.com", "licensing.md.mp.microsoft.com",
                         "oneocsp.microsoft.com", "ocsp.digicert.com",
                         "licensing.mp.microsoft.com", "test.dl.delivery.mp.microsoft.com",
-                        "www.google.com", "api.openai.com", "chatgpt.com", "8.8.8.8" })
+                        "www.google.com", "api.openai.com", "chatgpt.com", "x.ai", "grok.com", "accounts.x.ai", "8.8.8.8" })
                     {
                         using (var socket = new TcpClient())
                         {
@@ -588,7 +599,8 @@ namespace FrpGui
                             using (var reader = new StreamReader(stream))
                             {
                                 var read = reader.ReadToEndAsync();
-                                string expected = host == "www.google.com" || host == "api.openai.com" || host == "chatgpt.com" || host == "8.8.8.8" ? "TUNNEL" : "DIRECT";
+                                string expected = host == "www.google.com" || host == "api.openai.com" || host == "chatgpt.com" ||
+                                    host == "x.ai" || host == "grok.com" || host == "accounts.x.ai" || host == "8.8.8.8" ? "TUNNEL" : "DIRECT";
                                 Check(await Task.WhenAny(read, Task.Delay(5000)) == read && (await read).EndsWith(expected),
                                     "Unexpected outbound for " + host + ", expected " + expected);
                             }
@@ -694,9 +706,22 @@ namespace FrpGui
             enableServer.Checked = true;
             await Until(() => ServerInternet.Current.Server == "127.0.0.1:" + visitor, "Re-enable after clear", server);
             Dialog("代理设置", () => Click(server, "ProxySettings"), form =>
-                Find<TextBox>(form, "DirectRules").AppendText(Environment.NewLine + "live-edit.example"));
-            await Until(() => (ServerInternet.Current.Bypass ?? "").Split(';').Contains("*.live-edit.example"), "Apply whitelist while running", server);
-            Check(store.Get(Role.Server).Selected.DirectRules.Contains("domain:live-edit.example"), "Edited rules saved to active profile");
+            {
+                var rulesBox = Find<TextBox>(form, "DirectRules");
+                Check(rulesBox.AcceptsReturn && rulesBox.MaxLength == 0 && !rulesBox.ReadOnly, "DirectRules allows multiline unrestricted edits");
+                rulesBox.AppendText(Environment.NewLine + "live-edit.example");
+                Fill(form, "NewDirectRule", "grok.com");
+                Click(form, "AddDirectRule");
+                Check(rulesBox.Text.Contains("domain:grok.com") && Find<TextBox>(form, "NewDirectRule").Text == "", "Quick-add appends grok.com");
+                CaptureForm(form, Path.Combine(root, "proxy-settings-dialog.png"));
+            });
+            await Until(() =>
+            {
+                var bypassList = (ServerInternet.Current.Bypass ?? "").Split(';');
+                return bypassList.Contains("*.live-edit.example") && bypassList.Contains("grok.com") && bypassList.Contains("*.grok.com");
+            }, "Apply whitelist while running", server);
+            Check(store.Get(Role.Server).Selected.DirectRules.Contains("domain:live-edit.example") &&
+                store.Get(Role.Server).Selected.DirectRules.Contains("domain:grok.com"), "Edited rules saved to active profile");
             await VerifyProxy(visitor, httpPort, tlsPort);
             Capture(window, Path.Combine(root, "server-proxy.png"));
             Check(await Request(mappingPort, null, false) == "tcp-echo", "Ordinary mapping alongside STCP");
@@ -844,10 +869,15 @@ namespace FrpGui
 
         private static void Capture(MainWindow window, string file)
         {
-            window.Refresh();
-            using (var image = new Bitmap(window.Width, window.Height))
+            CaptureForm(window, file);
+        }
+
+        private static void CaptureForm(Form form, string file)
+        {
+            form.Refresh();
+            using (var image = new Bitmap(form.Width, form.Height))
             {
-                window.DrawToBitmap(image, new Rectangle(Point.Empty, window.Size));
+                form.DrawToBitmap(image, new Rectangle(Point.Empty, form.Size));
                 image.Save(file);
             }
         }
